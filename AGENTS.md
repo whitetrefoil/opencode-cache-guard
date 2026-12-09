@@ -66,6 +66,7 @@ bunx tsc --noEmit
   - `dist/memory/context.js` 约 37-43 行：注入文本为 `<memory_context>\n${header}\n\n${parts.join("\n")}\n</memory_context>`。
 - 失败案例：`/Users/zhangxiao/Downloads/compaction_debug_2.md`（只读）。结构为「核心指令 part + memory_context part + 尾段 part」；warm/compaction 请求只剩核心指令。
 - compaction hook 执行时，summary prompt 尚未由 opencode 追加；因此本插件快照天然缺这条，属于已知局限。
+- 实测（2026-12-09）：相邻 context 请求间 tool part 状态过渡会产生预期内 violation；个别会话有两个 mem part（其他插件也注入），修复按歧义跳过。详见 README 局限。
 
 ## 日志 schema（摘要）
 

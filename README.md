@@ -114,6 +114,8 @@
 - **状态只在内存中**：opencode 重启后首条请求只重建基线；在重新出现一次正常 `memory_context` 请求之前，没有可用于恢复的参照。LRU 最多 32 个 session，超出后最久未访问的 session 状态被淘汰。
 - **compaction 快照缺 summary prompt**：compaction hook 在 opencode 追加 summary prompt 之前执行，所以本插件记录的是被摘要的转录；compaction 之后的下一条请求与快照的 messages 差异属于预期。
 - `title`、`compaction` 等辅助请求会产生预期内的 `violation` 日志，初版不做抑制。
+- **工具 part 状态过渡是预期噪声**：相邻请求之间 tool part 的状态变化（如 pending→completed）会改变消息指纹，产生 `violation`。非文本 part 按全部字段做指纹，未发送给模型的字段变化也可能被计为差异。
+- **多个 `memory_context` 时不修复**：实测存在其他插件也注入 `<memory_context>` 的会话（同一请求出现两个 mem part）。此时无法确定正确前缀，守卫只记录 `fix-skipped(multiple-memory-parts)`，不修复。
 - `opencode-mem` 的 `memory_context` 文本若每一轮都变化（例如包含时间戳），会持续记录 `memory-changed`，本插件不修复。
 - 插件顺序检查依赖 `ctx.plugin.list()` 的返回 shape；调用失败或拿不到自身 id 时跳过检查，不会影响插件运行。
 
