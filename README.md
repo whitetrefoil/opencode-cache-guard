@@ -84,7 +84,7 @@
 
 ## 内置修复规则 `memory-context-restore`
 
-识别 `memory_context` part：`part.text` 同时包含 `<memory_context>` 与 `</memory_context>`。
+识别 `memory_context` part：**整段即块**——`part.text` 去除首尾空白后以 `<memory_context>` 开头、以 `</memory_context>` 结尾（与 opencode-mem 的独立 part 注入格式一致）。指令文档中引用的模板文本（标签嵌在长文本中间）不会被误判。
 
 设 `P` 为最近一次恰含一个 mem part 的请求的 system（修复后状态），`k` 为该 part 的索引；`C` 为当前请求的 system：
 
@@ -115,7 +115,7 @@
 - **compaction 快照缺 summary prompt**：compaction hook 在 opencode 追加 summary prompt 之前执行，所以本插件记录的是被摘要的转录；compaction 之后的下一条请求与快照的 messages 差异属于预期。
 - `title`、`compaction` 等辅助请求会产生预期内的 `violation` 日志，初版不做抑制。
 - **工具 part 状态过渡是预期噪声**：相邻请求之间 tool part 的状态变化（如 pending→completed）会改变消息指纹，产生 `violation`。非文本 part 按全部字段做指纹，未发送给模型的字段变化也可能被计为差异。
-- **多个 `memory_context` 时不修复**：实测存在其他插件也注入 `<memory_context>` 的会话（同一请求出现两个 mem part）。此时无法确定正确前缀，守卫只记录 `fix-skipped(multiple-memory-parts)`，不修复。
+- **多个独立 `memory_context` part 时不修复**：无法确定正确前缀，只记录 `fix-skipped(multiple-memory-parts)`。注意：早期版本用「包含两个标签」识别，曾把 AGENTS.md 中引用的注入模板误判为 mem part（2026-12-09 实测发现），现已改为「整段即块」识别；若再看到该跳过事件，说明确实存在多个独立注入块。
 - `opencode-mem` 的 `memory_context` 文本若每一轮都变化（例如包含时间戳），会持续记录 `memory-changed`，本插件不修复。
 - 插件顺序检查依赖 `ctx.plugin.list()` 的返回 shape；调用失败或拿不到自身 id 时跳过检查，不会影响插件运行。
 

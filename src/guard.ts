@@ -473,8 +473,11 @@ export function diffMessages(
 /* -------------------------------------------------------------------------- */
 
 export function isMemoryPart(part: SystemPartLike | undefined): boolean {
-  const text = safeString(part?.text) ?? "";
-  return text.includes(MEMORY_OPEN_TAG) && text.includes(MEMORY_CLOSE_TAG);
+  // opencode-mem 注入的是「整段即块」的独立 part：trim 后以开标签开头、闭标签结尾。
+  // 不能用「包含两个标签」判定：指令文档（如 AGENTS.md）里引用的模板文本也包含
+  // 这两个标签，会被误判为 mem part，导致正常请求被当作多 mem 歧义而失去修复参照。
+  const text = (safeString(part?.text) ?? "").trim();
+  return text.startsWith(MEMORY_OPEN_TAG) && text.endsWith(MEMORY_CLOSE_TAG);
 }
 
 export function findMemoryPartIndexes(parts: readonly SystemPartLike[]): number[] {

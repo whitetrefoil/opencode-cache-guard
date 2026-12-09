@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { planMemoryRestore } from "../src/guard";
+import { findMemoryPartIndexes, planMemoryRestore } from "../src/guard";
 import {
   asRecord,
   assistantText,
@@ -371,5 +371,56 @@ describe("memory_context 修复", () => {
     const violation = harness.events.find((event) => event.type === "violation");
     expect(violation).toBeDefined();
     expect(JSON.stringify(violation).length).toBeLessThan(8 * 1024);
+  });
+});
+
+describe("mem part 识别抗引用干扰", () => {
+  // 复现实测案例：项目 AGENTS.md 引用了 opencode-mem 的注入模板文本，
+  // 该指令 part 内含两个标签但并非独立 mem 块，不得被识别为 mem part。
+  const quotePart = textPart(
+    "注入格式为 `<memory_context>\\n${header}\\n\\n${parts.join(\"\\n\")}\\n</memory_context>`，其余说明从略。",
+  );
+  const tuningPart = textPart("<model_tuning>\n优先查官方文档。\n</model_tuning>");
+
+  test("嵌入在长文本中的标签引用不算 mem part", () => {
+    expect(findMemoryPartIndexes([quotePart])).toEqual([]);
+    expect(findMemoryPartIndexes([textPart("<memory_context>开头但后面还有正文</memory_context> trailing")])).toEqual([]);
+  });
+
+  test("整段即块的 part 允许首尾空白", () => {
+    expect(findMemoryPartIndexes([textPart(`\n${memoryPart().text}\n`)])).toEqual([0]);
+  });
+
+  test("含引用指令 part 的会话仍能建立参照并在 compaction 修复（实测案例形态）", async () => {
+    const harness = createHarness();
+    const { core, memory } = caseParts();
+
+    // context 请求：核心 + 引用指令 + 真实 mem + model_tuning，恰一个 mem part。
+    await harness.guard.handle(
+      makeEvent([core, quotePart, memory, tuningPart], [userText("一")]),
+      "context",
+    );
+    expect(harness.events).toHaveLength(0);
+    expect(harness.state.get("ses_test")?.lastWithMemory?.memIndex).toBe(2);
+
+    // compaction 请求：真实 mem 丢失，model_tuning 前移；消息只追加。
+    const compaction = makeEvent(
+      [core, quotePart, tuningPart],
+      [userText("一"), assistantText("好"), userText("摘要请求")],
+    );
+    await harness.guard.handle(compaction, "compaction");
+
+    const fix = harness.events.find((event) => event.type === "fix");
+    expect(fix).toBeDefined();
+    expect(fix?.shape).toBe("A");
+    expect(fix?.index).toBe(2);
+    expect(compaction.system.map((part) => part.text)).toEqual([
+      core.text,
+      quotePart.text,
+      memory.text,
+      tuningPart.text,
+    ]);
+    // 修复后 system 与上一轮完全一致、消息只追加：不应有 violation。
+    expect(harness.events.some((event) => event.type === "violation")).toBe(false);
   });
 });

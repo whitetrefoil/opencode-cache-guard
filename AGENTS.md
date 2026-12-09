@@ -34,6 +34,7 @@ bunx tsc --noEmit
 - **hook 回调绝不能抛错**：`guard.handle` 全程 try/catch；内部错误写 `error` 事件后原样放行。logger 的 `write` 必须永不 reject，写入失败只 `console.error`。
 - **system 判定要求逐 part 完全相等**：顺序、数量、`type`、`text`、`cache` 任一不同即违规；part 的 `metadata` 不参与指纹。
 - **messages 判定只允许末尾追加**：长度不得缩短，公共前缀逐条哈希一致；消息元素级 `metadata` 不参与指纹。content 可为 string、单 part 或 part 数组，string 与单个 text part 必须等价。
+- **mem part 识别为「整段即块」**：trim 后以 `<memory_context>` 开头、`</memory_context>` 结尾；不得用「包含两个标签」判定，避免指令文档引用的模板文本误判。
 - **mem 修复只处理两种无歧义形态**：
   - A：`C === P 去掉 mem part` → 插回索引 `k`；
   - B：`C === P.slice(0, k)` → 追加到末尾；
@@ -66,7 +67,7 @@ bunx tsc --noEmit
   - `dist/memory/context.js` 约 37-43 行：注入文本为 `<memory_context>\n${header}\n\n${parts.join("\n")}\n</memory_context>`。
 - 失败案例：`/Users/zhangxiao/Downloads/compaction_debug_2.md`（只读）。结构为「核心指令 part + memory_context part + 尾段 part」；warm/compaction 请求只剩核心指令。
 - compaction hook 执行时，summary prompt 尚未由 opencode 追加；因此本插件快照天然缺这条，属于已知局限。
-- 实测（2026-12-09）：相邻 context 请求间 tool part 状态过渡会产生预期内 violation；个别会话有两个 mem part（其他插件也注入），修复按歧义跳过。详见 README 局限。
+- 实测（2026-12-09）：相邻 context 请求间 tool part 状态过渡会产生预期内 violation。曾出现 `multiple-memory-parts` 误报：根因是 AGENTS.md 引用的注入模板文本被「包含两个标签」的旧识别规则误判为 mem part，已改为「整段即块」（trim 后以开标签开头、闭标签结尾）并加回归测试。详见 README 局限。
 
 ## 日志 schema（摘要）
 
