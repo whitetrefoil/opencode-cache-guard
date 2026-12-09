@@ -1,0 +1,375 @@
+import { describe, expect, test } from "bun:test";
+import { planMemoryRestore } from "../src/guard";
+import {
+  asRecord,
+  assistantText,
+  caseParts,
+  createHarness,
+  eventTypes,
+  makeEvent,
+  memoryPart,
+  textPart,
+  userText,
+} from "./helpers";
+
+describe("前缀追加监控", () => {
+  test("system 与消息均只追加时不产生任何日志", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+    expect(harness.events).toHaveLength(0);
+
+    await harness.guard.handle(
+      makeEvent([core, memory, tail], [userText("一"), assistantText("好"), userText("二")]),
+      "context",
+    );
+    expect(harness.events).toHaveLength(0);
+  });
+
+  test("system 任一 part 变化时判定违规，并记录首个分歧位置与摘录", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+
+    const changedTail = textPart("围绕目标、约束和验收条件推进。但尾段被改写了。");
+    const second = makeEvent([core, memory, changedTail], [userText("一")]);
+    await harness.guard.handle(second, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["violation"]);
+    const violation = harness.events[0]!;
+    expect(violation.kind).toBe("context");
+    expect(violation.prevKind).toBe("context");
+    expect(violation.systemChanged).toBe(true);
+    expect(violation.messagesChanged).toBe(false);
+    expect(violation.fixed).toBe(false);
+
+    const system = asRecord(violation.system);
+    expect(system.changed).toBe(true);
+    expect(system.firstDiffIndex).toBe(2);
+    expect(typeof system.charIndex).toBe("number");
+    const prev = asRecord(system.prev);
+    const curr = asRecord(system.curr);
+    expect(prev.textLength).toBe(tail.text.length);
+    expect(curr.textLength).toBe(changedTail.text.length);
+    expect(String(prev.after).length).toBeLessThanOrEqual(200);
+    expect(String(curr.after).length).toBeLessThanOrEqual(200);
+
+    const messages = asRecord(violation.messages);
+    expect(messages.changed).toBe(false);
+    expect(messages.appendOnly).toBe(true);
+    expect(messages.prevLen).toBe(1);
+    expect(messages.currLen).toBe(1);
+  });
+
+  test("已有消息被改写时判定违规（historyReplaced）", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(
+      makeEvent([core, memory, tail], [userText("一"), assistantText("原始回复")]),
+      "context",
+    );
+    await harness.guard.handle(
+      makeEvent([core, memory, tail], [userText("一"), assistantText("被替换的回复")]),
+      "context",
+    );
+
+    expect(eventTypes(harness.events)).toEqual(["violation"]);
+    const violation = harness.events[0]!;
+    expect(violation.systemChanged).toBe(false);
+    expect(violation.messagesChanged).toBe(true);
+
+    const system = asRecord(violation.system);
+    expect(system.changed).toBe(false);
+
+    const messages = asRecord(violation.messages);
+    expect(messages.changed).toBe(true);
+    expect(messages.firstDiffIndex).toBe(1);
+    expect(messages.historyReplaced).toBe(true);
+    expect(messages.historyShortened).toBe(false);
+    expect(asRecord(messages.prev).role).toBe("assistant");
+    expect(asRecord(messages.curr).role).toBe("assistant");
+  });
+
+  test("消息历史缩短时判定违规（historyShortened）", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(
+      makeEvent([core, memory, tail], [userText("一"), assistantText("好"), userText("二")]),
+      "context",
+    );
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一"), assistantText("好")]), "context");
+
+    expect(eventTypes(harness.events)).toEqual(["violation"]);
+    const messages = asRecord(harness.events[0]!.messages);
+    expect(messages.changed).toBe(true);
+    expect(messages.firstDiffIndex).toBe(2);
+    expect(messages.historyShortened).toBe(true);
+    expect(messages.historyReplaced).toBe(false);
+    expect(messages.curr).toBeNull();
+    expect(asRecord(messages.prev).role).toBe("user");
+  });
+
+  test("title 等辅助请求的合法差异仍记录 violation，靠 kind/prevKind 区分", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+    await harness.guard.handle(
+      makeEvent([core, memory, tail], [], { agent: undefined }),
+      "title",
+    );
+
+    expect(eventTypes(harness.events)).toEqual(["violation"]);
+    const violation = harness.events[0]!;
+    expect(violation.kind).toBe("title");
+    expect(violation.prevKind).toBe("context");
+    expect(violation.agent).toBeNull();
+    expect(violation.systemChanged).toBe(false);
+    expect(violation.messagesChanged).toBe(true);
+  });
+});
+
+describe("memory_context 修复", () => {
+  test("情形 A：只丢失 mem part 时按原索引插回原对象，silent 恢复", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+    expect(harness.events).toHaveLength(0);
+
+    const warm = makeEvent([core, tail], [userText("一")]);
+    await harness.guard.handle(warm, "generate");
+
+    expect(eventTypes(harness.events)).toEqual(["fix"]);
+    const fix = harness.events[0]!;
+    expect(fix.rule).toBe("memory-context-restore");
+    expect(fix.kind).toBe("generate");
+    expect(fix.index).toBe(1);
+    expect(fix.shape).toBe("A");
+    expect(fix.memTextLength).toBe(memory.text.length);
+
+    expect(warm.system).toHaveLength(3);
+    expect(warm.system[1]).toBe(memory);
+    expect(warm.system.map((part) => part.text)).toEqual([core.text, memory.text, tail.text]);
+
+    // 修复后系统与上一条完全一致，且消息只追加，因此没有 violation。
+    await harness.guard.handle(
+      makeEvent([core, memory, tail], [userText("一"), assistantText("好")]),
+      "context",
+    );
+    expect(eventTypes(harness.events)).toEqual(["fix"]);
+  });
+
+  test("情形 A 修复与消息违规独立：同一次请求可同时 fixed=true 且 messagesChanged=true", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+    const warm = makeEvent([core, tail], [userText("被改写的消息")]);
+    await harness.guard.handle(warm, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["fix", "violation"]);
+    const violation = harness.events[1]!;
+    expect(violation.fixed).toBe(true);
+    expect(violation.systemChanged).toBe(false);
+    expect(violation.messagesChanged).toBe(true);
+  });
+
+  test("情形 B：mem 及其后 part 一并丢失时追加到末尾，尾段丢失仍记录 violation", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+
+    // 失败案例：warm 请求只剩核心指令，mem 与尾段都丢失。
+    const warm = makeEvent([core], [userText("一")]);
+    await harness.guard.handle(warm, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["fix", "violation"]);
+    const fix = harness.events[0]!;
+    expect(fix.index).toBe(1);
+    expect(fix.shape).toBe("B");
+    expect(warm.system).toHaveLength(2);
+    expect(warm.system[1]).toBe(memory);
+
+    const violation = harness.events[1]!;
+    expect(violation.fixed).toBe(true);
+    expect(violation.systemChanged).toBe(true);
+    const system = asRecord(violation.system);
+    expect(system.firstDiffIndex).toBe(2);
+    expect(asRecord(system.prev).textLength).toBe(tail.text.length);
+    expect(system.curr).toBeNull();
+
+    // 修复后的状态成为新的 last/lastWithMemory。
+    const entry = harness.state.get("ses_test");
+    expect(entry?.last?.system).toHaveLength(2);
+    expect(entry?.lastWithMemory?.parts).toHaveLength(2);
+    expect(entry?.lastWithMemory?.memIndex).toBe(1);
+
+    // 再次丢失时基于更新后的参照恢复，且不再产生 system violation。
+    const warmAgain = makeEvent([core], [userText("一")]);
+    await harness.guard.handle(warmAgain, "context");
+    expect(eventTypes(harness.events)).toEqual(["fix", "violation", "fix"]);
+    expect(warmAgain.system).toHaveLength(2);
+    expect(warmAgain.system[1]).toBe(memory);
+  });
+
+  test("memory_context 文本改变时只记录 memory-changed，不修复，并更新参照", async () => {
+    const harness = createHarness();
+    const { core, tail } = caseParts();
+    const memoryA = memoryPart("profile A");
+    const memoryB = memoryPart("profile B");
+
+    await harness.guard.handle(makeEvent([core, memoryA, tail], [userText("一")]), "context");
+
+    const second = makeEvent([core, memoryB, tail], [userText("一")]);
+    await harness.guard.handle(second, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["memory-changed", "violation"]);
+    const changed = harness.events[0]!;
+    expect(changed.rule).toBe("memory-context-restore");
+    expect(changed.reason).toBe("text");
+    expect(changed.prevIndex).toBe(1);
+    expect(changed.currIndex).toBe(1);
+    expect(changed.prevLength).toBe(memoryA.text.length);
+    expect(changed.currLength).toBe(memoryB.text.length);
+    expect(second.system[1]).toBe(memoryB);
+    expect(harness.events[1]!.fixed).toBe(false);
+
+    // 参照已更新为 memoryB；下一轮只缺 mem 时插回的是 memoryB。
+    const warm = makeEvent([core, tail], [userText("一")]);
+    await harness.guard.handle(warm, "context");
+    expect(warm.system[1]).toBe(memoryB);
+    expect(eventTypes(harness.events).slice(-1)).toEqual(["fix"]);
+  });
+
+  test("memory_context 索引变化时只记录 memory-changed，不修复", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+
+    const moved = makeEvent([core, tail, memory], [userText("一")]);
+    await harness.guard.handle(moved, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["memory-changed", "violation"]);
+    const changed = harness.events[0]!;
+    expect(changed.reason).toBe("index");
+    expect(changed.prevIndex).toBe(1);
+    expect(changed.currIndex).toBe(2);
+    expect(moved.system[2]).toBe(memory);
+    expect(harness.events[1]!.fixed).toBe(false);
+    expect(harness.state.get("ses_test")?.lastWithMemory?.memIndex).toBe(2);
+  });
+
+  test("其余 system 部分同时变化时不修复，只记录 fix-skipped", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+
+    const coreChanged = textPart(`${core.text}\n新增核心指令`);
+    const tailChanged = textPart(`${tail.text}\n新增尾段`);
+    const second = makeEvent([coreChanged, tailChanged], [userText("一")]);
+    await harness.guard.handle(second, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["fix-skipped", "violation"]);
+    const skipped = harness.events[0]!;
+    expect(skipped.reason).toBe("system-mismatch");
+    expect(skipped.prevLen).toBe(3);
+    expect(skipped.currLen).toBe(2);
+    expect(second.system).toHaveLength(2);
+    expect(second.system).not.toContain(memory);
+    expect(harness.state.get("ses_test")?.lastWithMemory?.parts).toHaveLength(3);
+  });
+
+  test("没有 mem 参照时不修复，只提示一次 no-baseline", async () => {
+    const harness = createHarness();
+    const { core, tail } = caseParts();
+
+    // 首条请求只建基线，即使没有 mem 也不记日志。
+    await harness.guard.handle(makeEvent([core, tail], [userText("一")]), "context");
+    expect(harness.events).toHaveLength(0);
+
+    const second = makeEvent([core], [userText("一"), assistantText("好")]);
+    await harness.guard.handle(second, "context");
+    expect(eventTypes(harness.events)).toEqual(["fix-skipped", "violation"]);
+    expect(harness.events[0]!.reason).toBe("no-baseline");
+    expect(second.system).toHaveLength(1);
+
+    // 同一 session 不重复刷 no-baseline。
+    await harness.guard.handle(
+      makeEvent([core], [userText("一"), assistantText("好"), userText("二")]),
+      "context",
+    );
+    expect(harness.events.filter((event) => event.type === "fix-skipped")).toHaveLength(1);
+    expect(harness.events.some((event) => event.type === "fix")).toBe(false);
+  });
+
+  test("system 中存在多个 memory_context 时不修复，并保留旧参照", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+    const memoryExtra = memoryPart("extra");
+
+    await harness.guard.handle(makeEvent([core, memory, tail], [userText("一")]), "context");
+
+    const second = makeEvent([core, memory, memoryExtra, tail], [userText("一")]);
+    await harness.guard.handle(second, "context");
+
+    expect(eventTypes(harness.events)).toEqual(["fix-skipped", "violation"]);
+    const skipped = harness.events[0]!;
+    expect(skipped.reason).toBe("multiple-memory-parts");
+    expect(skipped.memPartCount).toBe(2);
+    expect(second.system).toHaveLength(4);
+
+    const entry = harness.state.get("ses_test");
+    expect(entry?.lastWithMemory?.parts).toHaveLength(3);
+    expect(entry?.lastWithMemory?.memIndex).toBe(1);
+  });
+
+  test("首条请求即使有多个 memory_context 也只建基线，不记日志", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+
+    const first = makeEvent([core, memory, memoryPart("extra"), tail], [userText("一")]);
+    await harness.guard.handle(first, "context");
+
+    expect(harness.events).toHaveLength(0);
+    expect(first.system).toHaveLength(4);
+    expect(harness.state.get("ses_test")?.lastWithMemory).toBeUndefined();
+  });
+
+  test("参照中的 mem part 不唯一时判定 ambiguous-baseline", () => {
+    const { core, memory, tail } = caseParts();
+    const plan = planMemoryRestore([core], {
+      parts: [core, memory, memoryPart("extra"), tail],
+      memIndex: 1,
+    });
+
+    expect(plan.kind).toBe("skip");
+    if (plan.kind === "skip") {
+      expect(plan.reason).toBe("ambiguous-baseline");
+      expect(plan.details.memPartCount).toBe(2);
+    }
+  });
+
+  test("violation 通过摘录截断把单事件控制在约 8KB 内", async () => {
+    const harness = createHarness();
+    const { core, memory } = caseParts();
+    const longTail = textPart("a".repeat(20_000));
+
+    await harness.guard.handle(makeEvent([core, memory, longTail], [userText("一")]), "context");
+    await harness.guard.handle(
+      makeEvent([core, memory, textPart("b".repeat(20_000))], [userText("二".repeat(10_000))]),
+      "context",
+    );
+
+    const violation = harness.events.find((event) => event.type === "violation");
+    expect(violation).toBeDefined();
+    expect(JSON.stringify(violation).length).toBeLessThan(8 * 1024);
+  });
+});
