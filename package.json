@@ -1,7 +1,7 @@
 {
   "name": "opencode-cache-guard",
   "version": "0.1.0",
-  "description": "OpenCode v2 插件：监控提示词前缀缓存是否只追加，并修复丢失的 memory_context。",
+  "description": "OpenCode v2 插件：监控提示词前缀缓存是否只追加，并修复丢失的 memory_context 与 phase reminder。",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

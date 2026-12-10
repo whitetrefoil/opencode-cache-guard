@@ -126,6 +126,11 @@ export function summarize(record: LogEvent): string {
     case "fix-skipped":
       parts.push(`rule=${String(record.rule)} reason=${String(record.reason)}`);
       break;
+    case "phase-diagnostic":
+      parts.push(
+        `status=${String(record.status)} messages=${String(record.messageCount)} tags=${String(record.taggedPartCount)}`,
+      );
+      break;
     case "warning":
       parts.push(`code=${String(record.code)} ${truncate(String(record.message ?? ""), 200)}`);
       break;

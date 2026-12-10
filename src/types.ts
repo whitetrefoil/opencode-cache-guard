@@ -28,9 +28,17 @@ export interface SystemPartLike {
 
 /** hook 事件中的消息。content 的形态不固定，交由规范化函数防御式处理。 */
 export interface MessageLike {
+  /** 稳定消息 ID；phase 专用指纹会包含它，避免同文换 ID 被误判为同一前缀。 */
+  readonly id?: string;
   readonly role: string;
+  /** 真实事件中 content 为 part 数组；phase 恢复通过替换整个消息对象来更新。 */
   readonly content: unknown;
+  /** 宿主存储元数据；SDK 明确不发给模型，通用与 phase 指纹都不使用。 */
   readonly metadata?: Record<string, unknown>;
+  /** 消息级 provider native 数据；phase 专用指纹会精确包含。 */
+  readonly native?: Record<string, Record<string, unknown>>;
+  /** `native` 的旧字段名；phase 专用指纹同样精确包含。 */
+  readonly providerMetadata?: Record<string, Record<string, unknown>>;
 }
 
 /** 四种 hook 事件的公共结构。title 事件没有 agent 字段。 */
@@ -38,7 +46,11 @@ export interface GuardEventLike {
   readonly sessionID: string;
   readonly model: ModelRefLike;
   readonly system: SystemPartLike[];
-  readonly messages: readonly MessageLike[];
+  /**
+   * 真实 hook 事件的 messages 属性可替换；phase 恢复会先在本地构造完整下一数组，
+   * 再一次性赋值，避免恢复 host 与追加提示之间出现半修改。
+   */
+  messages: MessageLike[];
   readonly agent?: string;
 }
 

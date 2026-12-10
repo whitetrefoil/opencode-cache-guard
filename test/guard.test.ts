@@ -144,7 +144,8 @@ describe("memory_context 修复", () => {
     const warm = makeEvent([core, tail], [userText("一")]);
     await harness.guard.handle(warm, "generate");
 
-    expect(eventTypes(harness.events)).toEqual(["fix"]);
+    // generate 会额外写一条 phase 只读诊断；明确断言预期诊断，而不是过滤后忽略它。
+    expect(eventTypes(harness.events)).toEqual(["fix", "phase-diagnostic"]);
     const fix = harness.events[0]!;
     expect(fix.rule).toBe("memory-context-restore");
     expect(fix.kind).toBe("generate");
@@ -152,16 +153,23 @@ describe("memory_context 修复", () => {
     expect(fix.shape).toBe("A");
     expect(fix.memTextLength).toBe(memory.text.length);
 
+    const diagnostic = harness.events[1]!;
+    expect(diagnostic.kind).toBe("generate");
+    expect(diagnostic.status).toBe("no-donor");
+    expect(diagnostic.messageCount).toBe(1);
+    expect(diagnostic.taggedPartCount).toBe(0);
+
     expect(warm.system).toHaveLength(3);
     expect(warm.system[1]).toBe(memory);
     expect(warm.system.map((part) => part.text)).toEqual([core.text, memory.text, tail.text]);
 
-    // 修复后系统与上一条完全一致，且消息只追加，因此没有 violation。
+    // 修复后系统与上一条完全一致，且消息只追加，因此没有 violation，也不新增任何日志。
+    const countAfterDiagnostic = harness.events.length;
     await harness.guard.handle(
       makeEvent([core, memory, tail], [userText("一"), assistantText("好")]),
       "context",
     );
-    expect(eventTypes(harness.events)).toEqual(["fix"]);
+    expect(harness.events).toHaveLength(countAfterDiagnostic);
   });
 
   test("情形 A 修复与消息违规独立：同一次请求可同时 fixed=true 且 messagesChanged=true", async () => {

@@ -53,6 +53,19 @@ describe("JSONL 日志", () => {
     expect(summary.length).toBeLessThanOrEqual(501);
   });
 
+  test("phase-diagnostic 摘要包含状态与计数", () => {
+    const summary = summarize({
+      type: "phase-diagnostic",
+      sessionID: "ses_1",
+      status: "history-mismatch",
+      messageCount: 5,
+      taggedPartCount: 0,
+    });
+    expect(summary).toContain("status=history-mismatch");
+    expect(summary).toContain("messages=5");
+    expect(summary).toContain("tags=0");
+  });
+
   test("日志目录不可写时 write 仍 resolve，只报告 console.error", async () => {
     const root = await makeTempDir();
     const blocker = join(root, "blocker");

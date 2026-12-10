@@ -18,7 +18,7 @@ interface PluginListContext {
 }
 
 /**
- * opencode-cache-guard：放在 plugins 数组末尾的只读观察者 + 单条内置修复。
+ * opencode-cache-guard：放在 plugins 数组末尾的只读观察者 + 内置修复。
  *
  * - 注册 context/compaction/generate/title 四种 hook，所有请求共用一套状态；
  * - 通过 ctx.plugin.list() 尽力检查自己是否位于末尾，不满足时写 warning 事件；

@@ -1,3 +1,4 @@
+import type { PhaseDiagnosticStatus, PhaseDonor } from "./phase";
 import type { MemoryBaseline, RequestSnapshot } from "./types";
 
 export interface SessionEntry {
@@ -10,6 +11,16 @@ export interface SessionEntry {
    * 对从未出现 memory_context 的 session，此标记避免之后每轮都刷同样的日志。
    */
   noBaselineReported?: boolean;
+  /**
+   * 最近一次正常 context 请求建立且仍有效的 phase reminder donor；
+   * 后续 context 无 reminder、出现歧义或含无法精确编码的值时会清空。与 last 完全独立。
+   */
+  phaseDonor?: PhaseDonor;
+  /**
+   * 最近一次 generate phase 诊断的状态。仅用于去重：
+   * warming 可能频繁发生，相同诊断状态不重复写日志。
+   */
+  lastPhaseDiagnostic?: PhaseDiagnosticStatus;
 }
 
 /**

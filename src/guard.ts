@@ -1,6 +1,14 @@
-import { createHash } from "node:crypto";
+import { safeString, sha256, stableStringify } from "./hash";
 import type { Logger } from "./log";
+import {
+  PHASE_RULE,
+  diagnosePhase,
+  inspectPhaseSource,
+  planPhaseCompaction,
+} from "./phase";
+import type { PhaseCompactionPlan } from "./phase";
 import { StateStore } from "./state";
+import type { SessionEntry } from "./state";
 import type {
   GuardEventLike,
   LogEvent,
@@ -13,7 +21,9 @@ import type {
   SystemPartSnapshot,
 } from "./types";
 
-/** 内置修复规则标识。初版只有这一条规则，固定启用、无配置开关。 */
+export { sha256, stableStringify };
+
+/** 内置修复规则标识。固定启用、无配置开关。 */
 export const MEMORY_RULE = "memory-context-restore";
 export const MEMORY_OPEN_TAG = "<memory_context>";
 export const MEMORY_CLOSE_TAG = "</memory_context>";
@@ -24,7 +34,7 @@ const MESSAGE_EXCERPT_LIMIT = 120;
 export interface Guard {
   /**
    * 处理一次请求 hook。内部错误会被捕获并记录，绝不会向 opencode 抛出。
-   * 直接修改 event.system 以完成 mem 修复。
+   * 直接修改 event.system 以完成 mem 修复；phase 逻辑在快照之后修改出站 messages。
    */
   handle(event: GuardEventLike, kind: RequestKind): Promise<void>;
 }
@@ -71,6 +81,19 @@ async function processRequest(
   now: () => number,
 ): Promise<void> {
   const session = state.getOrCreate(event.sessionID);
+
+  // 正常 context 先在同步阶段使旧 donor 失效，再尝试确认新的合法唯一 donor。
+  // 这一段位于任何 phase 读取、任何 await 之前：检查抛错或并发交错都不会留下旧 donor。
+  if (kind === "context") {
+    session.phaseDonor = undefined;
+    try {
+      const inspection = inspectPhaseSource(event.messages);
+      if (inspection.kind === "donor") session.phaseDonor = inspection.donor;
+    } catch {
+      // phase 检查失败保持 donor 失效；不得影响 mem 修复、快照或请求本身。
+    }
+  }
+
   const previous = session.last;
   const baseline = session.lastWithMemory;
   let fixed = false;
@@ -203,6 +226,108 @@ async function processRequest(
       memIndex: finalMemIndexes[0]!,
     };
   }
+
+  // phase 逻辑始终在现有快照与状态更新之后执行：
+  // 恢复的 reminder 与临时尾提示只影响本次出站 compaction，不进入 last/donor。
+  await handlePhase(event, kind, session, logger, previous !== undefined);
+}
+
+/**
+ * phase reminder 的入站/出站分流。
+ *
+ * context 的 donor 失效与确认已在 processRequest 的同步阶段完成；这里只处理：
+ * - compaction：严格匹配后恢复 part 并追加临时提示，否则只写 fix-skipped；
+ * - generate：phase 诊断只读，按状态去重，不修改 event（既有 mem 修复仍可能修改 system）；
+ * - title：完全不参与 phase 逻辑。
+ */
+async function handlePhase(
+  event: GuardEventLike,
+  kind: RequestKind,
+  session: SessionEntry,
+  logger: Logger,
+  hasPrevious: boolean,
+): Promise<void> {
+  if (kind === "generate") {
+    // 首条请求只建基线、不记日志；warming 状态未变化时不重复刷日志。
+    if (!hasPrevious) return;
+    const diagnostic = diagnosePhase(event.messages, session.phaseDonor);
+    if (session.lastPhaseDiagnostic === diagnostic.status) return;
+    session.lastPhaseDiagnostic = diagnostic.status;
+    await writeEvent(logger, {
+      type: "phase-diagnostic",
+      sessionID: event.sessionID,
+      kind,
+      ...diagnostic,
+    });
+    return;
+  }
+
+  if (kind !== "compaction") return;
+  // 首条请求没有 donor，也不记日志；compaction 是低频事件，之后每次尝试都记录结果。
+  if (!hasPrevious) return;
+
+  const plan = planPhaseCompaction(event.messages, session.phaseDonor);
+  if (plan.kind === "skip") {
+    await writeEvent(logger, {
+      type: "fix-skipped",
+      rule: PHASE_RULE,
+      sessionID: event.sessionID,
+      kind,
+      reason: plan.reason,
+      ...plan.details,
+    });
+    return;
+  }
+
+  if (!applyPhaseRestore(event, plan)) {
+    await writeEvent(logger, {
+      type: "fix-skipped",
+      rule: PHASE_RULE,
+      sessionID: event.sessionID,
+      kind,
+      reason: "history-mismatch",
+      messageCount: plan.messageCount,
+      taggedPartCount: 0,
+      hostShapeOk: false,
+    });
+    return;
+  }
+
+  await writeEvent(logger, {
+    type: "fix",
+    rule: PHASE_RULE,
+    sessionID: event.sessionID,
+    kind,
+    index: plan.messageIndex,
+    partIndex: plan.partIndex,
+    messageCount: plan.messageCount,
+    reminderTextLength: reminderTextLength(plan.part),
+    hintAppended: true,
+  });
+}
+
+/**
+ * 只修改本次出站 compaction 的 messages：恢复数组已由 phase 模块基于判定阶段
+ * 同一份稳定快照构造，这里只做单次属性赋值，不重新读取 event.messages。
+ */
+function applyPhaseRestore(
+  event: GuardEventLike,
+  plan: Extract<PhaseCompactionPlan, { kind: "restore" }>,
+): boolean {
+  try {
+    // 真实 SessionRequest.messages 是可变属性；若事件对象被冻结/属性不可写，
+    // 严格模式下会抛错并被下面的 catch 捕获。赋值未抛错即视为提交成功，
+    // 不再读取 event.messages，避免 getter/代理产生额外副作用或错误判定。
+    event.messages = plan.messages;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reminderTextLength(part: Record<string, unknown>): number {
+  const text = part.text;
+  return typeof text === "string" ? text.length : 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -591,10 +716,6 @@ async function writeEvent(logger: Logger, event: LogEvent): Promise<void> {
   }
 }
 
-function safeString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
 function errorMessage(cause: unknown): string {
   if (cause instanceof Error) return cause.message;
   return String(cause);
@@ -603,63 +724,6 @@ function errorMessage(cause: unknown): string {
 function errorStack(cause: unknown): string | undefined {
   if (!(cause instanceof Error) || !cause.stack) return undefined;
   return cause.stack.length <= 4000 ? cause.stack : cause.stack.slice(0, 4000);
-}
-
-export function sha256(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
-
-/** 键排序的稳定序列化；用于让对象 part 的指纹不受键顺序影响。 */
-export function stableStringify(value: unknown): string {
-  return serialize(value, new Set<object>());
-}
-
-function serialize(value: unknown, stack: Set<object>): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-
-  switch (typeof value) {
-    case "string":
-      return JSON.stringify(value);
-    case "number":
-      return Number.isFinite(value) ? String(value) : JSON.stringify(String(value));
-    case "boolean":
-      return value ? "true" : "false";
-    case "bigint":
-      return `${JSON.stringify(value.toString())}n`;
-    case "symbol":
-    case "function":
-      return JSON.stringify(String(value));
-    default:
-      break;
-  }
-
-  if (value instanceof Uint8Array) {
-    const digest = createHash("sha256").update(value).digest("hex");
-    return `{"$bytes":${JSON.stringify(digest)},"byteLength":${value.byteLength}}`;
-  }
-
-  if (Array.isArray(value)) {
-    if (stack.has(value)) return JSON.stringify("[circular]");
-    stack.add(value);
-    const result = `[${value.map((item) => serialize(item, stack)).join(",")}]`;
-    stack.delete(value);
-    return result;
-  }
-
-  if (typeof value === "object") {
-    if (stack.has(value)) return JSON.stringify("[circular]");
-    stack.add(value);
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    const result = `{${keys
-      .map((key) => `${JSON.stringify(key)}:${serialize(record[key], stack)}`)
-      .join(",")}}`;
-    stack.delete(value);
-    return result;
-  }
-
-  return JSON.stringify(String(value));
 }
 
 export function commonPrefixLength(left: string, right: string): number {
