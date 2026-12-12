@@ -45,7 +45,7 @@ export interface MessageLike {
 export interface GuardEventLike {
   readonly sessionID: string;
   readonly model: ModelRefLike;
-  readonly system: SystemPartLike[];
+  system: SystemPartLike[];
   /**
    * 真实 hook 事件的 messages 属性可替换；phase 恢复会先在本地构造完整下一数组，
    * 再一次性赋值，避免恢复 host 与追加提示之间出现半修改。
@@ -93,11 +93,7 @@ export interface RequestSnapshot {
   readonly at: number;
 }
 
-/**
- * mem 修复参照：最近一次 system 中恰含一个 memory_context part 的请求。
- * `parts` 是 system 数组的浅拷贝，保留 part 对象本身，修复时可原样插回
- * （包括其 cache 等字段）。
- */
+/** 上游最近一次只含一个记忆块的独立副本，自动修复不覆盖此参照。 */
 export interface MemoryBaseline {
   readonly parts: readonly SystemPartLike[];
   readonly memIndex: number;

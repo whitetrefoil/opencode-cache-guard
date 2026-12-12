@@ -1,4 +1,5 @@
-import { appendFile, mkdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, rename } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { LogEvent } from "./types";
@@ -9,7 +10,7 @@ export interface Logger {
 }
 
 export interface LoggerOptions {
-  /** 日志目录；默认 `~/.local/share/opencode/cache-guard`。 */
+  /** 插件专用目录，初始化时收紧权限。默认 `~/.local/share/opencode/cache-guard`。 */
   readonly dir?: string;
   /** 测试可注入时钟。 */
   readonly now?: () => Date;
@@ -22,6 +23,64 @@ export const LOG_FILE_NAME = "events.jsonl";
 
 export function defaultLogDir(): string {
   return join(homedir(), ".local", "share", "opencode", "cache-guard");
+}
+
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const BACKUP_COUNT = 3;
+const ERROR_MESSAGE_LIMIT = 1000;
+const ERROR_STACK_LIMIT = 4000;
+const pendingWrites = new Map<string, Promise<void>>();
+
+async function prepareDirectory(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const info = await lstat(dir);
+  if (!info.isDirectory()) throw new Error("日志路径必须是独立目录");
+  if ((info.mode & 0o777) !== 0o700) await chmod(dir, 0o700);
+  for (let index = 1; index <= BACKUP_COUNT; index++) {
+    const backup = join(dir, LOG_FILE_NAME + "." + index);
+    const prior = await lstat(backup).catch((cause: NodeJS.ErrnoException) => {
+      if (cause.code !== "ENOENT") throw cause;
+    });
+    if (!prior) continue;
+    if (!prior.isFile()) throw new Error("日志备份必须是普通文件");
+    if ((prior.mode & 0o777) !== 0o600) await chmod(backup, 0o600);
+  }
+}
+
+async function rotate(file: string): Promise<void> {
+  for (let index = BACKUP_COUNT; index > 0; index--) {
+    const source = index === 1 ? file : file + "." + (index - 1);
+    try {
+      await rename(source, file + "." + index);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+    }
+  }
+}
+
+async function appendLine(file: string, line: string): Promise<void> {
+  const bytes = Buffer.byteLength(line);
+  if (bytes > MAX_FILE_BYTES) throw new Error("单条日志超过文件大小上限");
+  const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW;
+  const handle = await open(file, flags, 0o600);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("日志路径必须是普通文件");
+    if ((info.mode & 0o777) !== 0o600) await handle.chmod(0o600);
+    if (info.size + bytes <= MAX_FILE_BYTES) {
+      await handle.writeFile(line);
+      return;
+    }
+  } finally {
+    await handle.close();
+  }
+  await rotate(file);
+  const next = await open(file, flags, 0o600);
+  try {
+    await next.writeFile(line);
+  } finally {
+    await next.close();
+  }
 }
 
 /**
@@ -39,34 +98,25 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   const warn = options.warn ?? ((message: string) => console.warn(message));
   const error = options.error ?? ((message: string, cause?: unknown) => console.error(message, cause));
 
-  // 目录初始化成功一次即可；失败时清掉缓存，让后续写入可以重试。
-  let dirReady: Promise<void> | undefined;
-  const ensureDir = (): Promise<void> => {
-    if (!dirReady) {
-      dirReady = mkdir(dir, { recursive: true }).then(
-        () => undefined,
-        (cause: unknown) => {
-          dirReady = undefined;
-          throw cause;
-        },
-      );
-    }
-    return dirReady;
-  };
-
-  // 用一条 promise 链串行化追加写；即使上一次失败，下一次仍继续尝试。
-  let queue: Promise<void> = Promise.resolve();
-
+  let ready = false;
   const appendOne = async (line: string): Promise<void> => {
-    await ensureDir();
-    await appendFile(file, line, "utf8");
+    if (!ready) {
+      await prepareDirectory(dir);
+      ready = true;
+    }
+    await appendLine(file, line);
   };
 
   const write = (event: LogEvent): Promise<void> => {
-    const record: LogEvent = { ts: now().toISOString(), ...event };
+    let record: LogEvent;
     let line: string;
     try {
-      line = `${JSON.stringify(record)}\n`;
+      record = { ts: now().toISOString(), ...event };
+      if (record.type === "error") {
+        if (typeof record.message === "string") record.message = record.message.slice(0, ERROR_MESSAGE_LIMIT);
+        if (typeof record.stack === "string") record.stack = record.stack.slice(0, ERROR_STACK_LIMIT);
+      }
+      line = JSON.stringify(record) + "\n";
     } catch (cause) {
       // 事件里混入 BigInt/循环引用等不可序列化内容时也不能抛给请求方。
       try {
@@ -83,17 +133,19 @@ export function createLogger(options: LoggerOptions = {}): Logger {
       // 控制台摘要失败不影响落盘。
     }
 
-    const task = queue.then(
-      () => appendOne(line),
-      () => appendOne(line),
-    );
-    queue = task.catch(() => undefined);
-    return task.catch((cause: unknown) => {
+    // 同一进程内多个插件实例也可能共用文件，轮转和追加必须串行。
+    const previous = pendingWrites.get(file) ?? Promise.resolve();
+    const task = previous.then(() => appendOne(line)).catch((cause: unknown) => {
+      ready = false;
       try {
         error(`[opencode-cache-guard] 日志写入失败：${file}`, cause);
       } catch {
         // 最后一道保险：任何日志问题都不得冒泡到请求。
       }
+    });
+    pendingWrites.set(file, task);
+    return task.finally(() => {
+      if (pendingWrites.get(file) === task) pendingWrites.delete(file);
     });
   };
 
@@ -135,7 +187,7 @@ export function summarize(record: LogEvent): string {
       parts.push(`code=${String(record.code)} ${truncate(String(record.message ?? ""), 200)}`);
       break;
     case "error":
-      parts.push(truncate(String(record.message ?? ""), 200));
+      parts.push(`scope=${String(record.scope ?? "unknown")}`);
       break;
   }
 
@@ -144,4 +196,21 @@ export function summarize(record: LogEvent): string {
 
 function truncate(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`;
+}
+
+/** 异常本身可能带抛错的访问器或无法转换为字符串。 */
+export function errorDetails(cause: unknown): { message: string; stack?: string } {
+  let message = "无法读取异常信息";
+  try {
+    message = String(cause instanceof Error ? cause.message : cause).slice(0, ERROR_MESSAGE_LIMIT);
+  } catch {
+    // 保留默认提示。
+  }
+  try {
+    const stack = cause instanceof Error ? cause.stack : undefined;
+    if (typeof stack === "string") return { message, stack: stack.slice(0, ERROR_STACK_LIMIT) };
+  } catch {
+    // 无法读取堆栈仍保留错误信息。
+  }
+  return { message };
 }

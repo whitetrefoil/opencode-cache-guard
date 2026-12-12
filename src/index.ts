@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { createGuard } from "./guard";
-import { createLogger, type Logger } from "./log";
+import { createLogger, errorDetails, type Logger } from "./log";
 import { StateStore } from "./state";
 
 export const PLUGIN_ID = "opencode-cache-guard";
@@ -108,8 +108,7 @@ async function writeSetupError(logger: Logger, cause: unknown): Promise<void> {
     await logger.write({
       type: "error",
       scope: "setup",
-      message: errorMessage(cause),
-      stack: errorStack(cause),
+      ...errorDetails(cause),
     });
   } catch {
     // 日志失败不得掩盖原始 setup 错误。
@@ -126,13 +125,4 @@ async function disposeAll(registrations: readonly RegistrationLike[]): Promise<v
       }
     }),
   );
-}
-
-function errorMessage(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
-function errorStack(cause: unknown): string | undefined {
-  if (!(cause instanceof Error) || !cause.stack) return undefined;
-  return cause.stack.length <= 4000 ? cause.stack : cause.stack.slice(0, 4000);
 }

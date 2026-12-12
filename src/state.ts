@@ -4,7 +4,7 @@ import type { MemoryBaseline, RequestSnapshot } from "./types";
 export interface SessionEntry {
   /** 最近一次请求（mem 修复后的最终状态）。 */
   last?: RequestSnapshot;
-  /** 最近一次 system 恰含一个 memory_context part 的请求。 */
+  /** 最近一次上游恰含一个 memory_context part 的独立副本。 */
   lastWithMemory?: MemoryBaseline;
   /**
    * 已经记录过「没有修复参照」的日志。首条请求只建基线不记日志；
