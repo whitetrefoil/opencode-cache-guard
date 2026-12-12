@@ -1,5 +1,5 @@
 import { safeString, sha256, stableStringify } from "./hash";
-import type { Logger } from "./log";
+import { errorDetails, type Logger } from "./log";
 import {
   PHASE_RULE,
   diagnosePhase,
@@ -56,38 +56,37 @@ export function createGuard(dependencies: GuardDependencies): Guard {
 
   return {
     async handle(event, kind) {
+      const logs: LogEvent[] = [];
+      let sessionID: string | undefined;
       try {
-        await processRequest(event, kind, state, logger, now);
+        // 请求判定与提交全程同步，任何日志等待都不能让旧请求回写新状态。
+        sessionID = event.sessionID;
+        processRequest(event, kind, sessionID, state.getOrCreate(sessionID), logs, now);
       } catch (cause) {
-        // 任何内部错误都只记录 error 事件；请求本身继续原样放行。
-        await writeEvent(logger, {
-          type: "error",
-          scope: "hook",
-          kind,
-          sessionID: safeString(event?.sessionID),
-          message: errorMessage(cause),
-          stack: errorStack(cause),
-        });
+        // 未提交的修复和差异日志一并丢弃，避免误报成功。
+        logs.length = 0;
+        logs.push({ type: "error", scope: "hook", kind, sessionID, ...errorDetails(cause) });
       }
+      await Promise.all(logs.map((record) => writeEvent(logger, record)));
     },
   };
 }
 
-async function processRequest(
+function processRequest(
   event: GuardEventLike,
   kind: RequestKind,
-  state: StateStore,
-  logger: Logger,
+  sessionID: string,
+  session: SessionEntry,
+  logs: LogEvent[],
   now: () => number,
-): Promise<void> {
-  const session = state.getOrCreate(event.sessionID);
-
+): void {
   // 正常 context 先在同步阶段使旧 donor 失效，再尝试确认新的合法唯一 donor。
   // 这一段位于任何 phase 读取、任何 await 之前：检查抛错或并发交错都不会留下旧 donor。
+  if (kind === "context") session.phaseDonor = undefined;
+  const messages = event.messages;
   if (kind === "context") {
-    session.phaseDonor = undefined;
     try {
-      const inspection = inspectPhaseSource(event.messages);
+      const inspection = inspectPhaseSource(messages);
       if (inspection.kind === "donor") session.phaseDonor = inspection.donor;
     } catch {
       // phase 检查失败保持 donor 失效；不得影响 mem 修复、快照或请求本身。
@@ -98,29 +97,32 @@ async function processRequest(
   const baseline = session.lastWithMemory;
   let fixed = false;
 
-  const memIndexes = findMemoryPartIndexes(event.system);
+  let system = event.system;
+  let reportNoBaseline = false;
+  const memIndexes = findMemoryPartIndexes(system);
 
   if (memIndexes.length === 0) {
     if (baseline) {
-      const plan = planMemoryRestore(event.system, baseline);
+      const plan = planMemoryRestore(system, baseline);
       if (plan.kind === "restore") {
-        // 原对象插回，连同 cache 字段一起恢复，确保前缀与上一轮完全一致。
-        event.system.splice(plan.index, 0, plan.part);
+        // 先构造候选数组，出站副本与参照隔离。所有检查成功后再一次性替换。
+        system = [...system];
+        system.splice(plan.index, 0, structuredClone(plan.part));
         fixed = true;
-        await writeEvent(logger, {
+        logs.push({
           type: "fix",
           rule: MEMORY_RULE,
-          sessionID: event.sessionID,
+          sessionID,
           kind,
           index: plan.index,
           memTextLength: plan.part.text.length,
           shape: plan.shape,
         });
       } else {
-        await writeEvent(logger, {
+        logs.push({
           type: "fix-skipped",
           rule: MEMORY_RULE,
-          sessionID: event.sessionID,
+          sessionID,
           kind,
           prevKind: previous?.kind ?? null,
           reason: plan.reason,
@@ -130,28 +132,28 @@ async function processRequest(
     } else if (previous && !session.noBaselineReported) {
       // 首条请求只建基线、不记日志。对从未出现过 memory_context 的 session，
       // 这里只提示一次「没有参照」，避免每轮请求都刷同样一行。
-      session.noBaselineReported = true;
-      await writeEvent(logger, {
+      reportNoBaseline = true;
+      logs.push({
         type: "fix-skipped",
         rule: MEMORY_RULE,
-        sessionID: event.sessionID,
+        sessionID,
         kind,
         prevKind: previous.kind,
         reason: "no-baseline",
-        prevLen: event.system.length,
+        prevLen: system.length,
       });
     }
   } else if (memIndexes.length === 1) {
     if (baseline) {
       const currentIndex = memIndexes[0]!;
-      const currentPart = event.system[currentIndex]!;
+      const currentPart = system[currentIndex]!;
       const baselinePart = baseline.parts[baseline.memIndex];
       if (baselinePart && currentPart.text !== baselinePart.text) {
         const charIndex = commonPrefixLength(baselinePart.text, currentPart.text);
-        await writeEvent(logger, {
+        logs.push({
           type: "memory-changed",
           rule: MEMORY_RULE,
-          sessionID: event.sessionID,
+          sessionID,
           kind,
           prevKind: previous?.kind ?? null,
           reason: "text",
@@ -164,10 +166,10 @@ async function processRequest(
           currExcerpt: excerptAround(currentPart.text, charIndex, SYSTEM_EXCERPT_LIMIT),
         });
       } else if (currentIndex !== baseline.memIndex) {
-        await writeEvent(logger, {
+        logs.push({
           type: "memory-changed",
           rule: MEMORY_RULE,
-          sessionID: event.sessionID,
+          sessionID,
           kind,
           prevKind: previous?.kind ?? null,
           reason: "index",
@@ -181,10 +183,10 @@ async function processRequest(
     // 多于一个 memory_context 时无法确定哪一个是正确前缀，一律只记录不修复。
     // 首条请求只建基线、不记日志，因此这里也要求存在上一条请求。
     if (previous) {
-      await writeEvent(logger, {
+      logs.push({
         type: "fix-skipped",
         rule: MEMORY_RULE,
-        sessionID: event.sessionID,
+        sessionID,
         kind,
         prevKind: previous.kind,
         reason: "multiple-memory-parts",
@@ -196,17 +198,21 @@ async function processRequest(
   }
 
   // 先修复再快照：last 表示修复后的最终状态，用于「只追加」监控。
-  const current = snapshotRequest(event, kind, now());
+  const current = snapshotRequest(
+    { system, messages, model: event.model, agent: event.agent, sessionID },
+    kind,
+    now(),
+  );
   if (previous) {
     const diff = diffRequestSnapshots(previous, current);
     if (diff) {
-      await writeEvent(logger, {
+      logs.push({
         type: "violation",
-        sessionID: event.sessionID,
+        sessionID,
         kind,
         prevKind: previous.kind,
-        agent: event.agent ?? null,
-        model: snapshotModel(event.model),
+        agent: current.agent ?? null,
+        model: current.model,
         systemChanged: diff.systemChanged,
         messagesChanged: diff.messagesChanged,
         system: diff.system,
@@ -216,62 +222,64 @@ async function processRequest(
     }
   }
 
+  // 自动补回的记忆不作为新参照，尤其不能让情形 B 丢掉原始尾段。
+  const nextBaseline = memIndexes.length === 1 ? captureMemory(system, memIndexes[0]!) : baseline;
+  const diagnostic = previous && kind === "generate" ? diagnosePhase(messages, session.phaseDonor) : undefined;
+  const plan = previous && kind === "compaction" ? planPhaseCompaction(messages, session.phaseDonor) : undefined;
+
+  if (fixed) event.system = system;
   session.last = current;
+  session.lastWithMemory = nextBaseline;
+  if (reportNoBaseline) session.noBaselineReported = true;
 
-  // 只有「恰含一个 mem part」的请求才能成为修复参照；多个或零个都保留旧参照。
-  const finalMemIndexes = findMemoryPartIndexes(event.system);
-  if (finalMemIndexes.length === 1) {
-    session.lastWithMemory = {
-      parts: [...event.system],
-      memIndex: finalMemIndexes[0]!,
-    };
+  if (diagnostic && session.lastPhaseDiagnostic !== diagnostic.status) {
+    session.lastPhaseDiagnostic = diagnostic.status;
+    logs.push({ type: "phase-diagnostic", sessionID, kind, ...diagnostic });
   }
-
-  // phase 逻辑始终在现有快照与状态更新之后执行：
-  // 恢复的 reminder 与临时尾提示只影响本次出站 compaction，不进入 last/donor。
-  await handlePhase(event, kind, session, logger, previous !== undefined);
+  // phase 的临时提示只进入出站请求，不进入快照。
+  if (plan) commitPhase(event, sessionID, plan, logs);
 }
 
-/**
- * phase reminder 的入站/出站分流。
- *
- * context 的 donor 失效与确认已在 processRequest 的同步阶段完成；这里只处理：
- * - compaction：严格匹配后恢复 part 并追加临时提示，否则只写 fix-skipped；
- * - generate：phase 诊断只读，按状态去重，不修改 event（既有 mem 修复仍可能修改 system）；
- * - title：完全不参与 phase 逻辑。
- */
-async function handlePhase(
-  event: GuardEventLike,
-  kind: RequestKind,
-  session: SessionEntry,
-  logger: Logger,
-  hasPrevious: boolean,
-): Promise<void> {
-  if (kind === "generate") {
-    // 首条请求只建基线、不记日志；warming 状态未变化时不重复刷日志。
-    if (!hasPrevious) return;
-    const diagnostic = diagnosePhase(event.messages, session.phaseDonor);
-    if (session.lastPhaseDiagnostic === diagnostic.status) return;
-    session.lastPhaseDiagnostic = diagnostic.status;
-    await writeEvent(logger, {
-      type: "phase-diagnostic",
-      sessionID: event.sessionID,
-      kind,
-      ...diagnostic,
-    });
-    return;
+function captureMemory(system: SystemPartLike[], memIndex: number): MemoryBaseline | undefined {
+  try {
+    const parts = structuredClone(system);
+    if (hasSharedMemory(parts, new Set())) return undefined;
+    return { parts, memIndex };
+  } catch {
+    // 上游给出了新记忆但无法复制，旧参照也不能继续使用。
+    return undefined;
   }
+}
 
-  if (kind !== "compaction") return;
-  // 首条请求没有 donor，也不记日志；compaction 是低频事件，之后每次尝试都记录结果。
-  if (!hasPrevious) return;
+/** structuredClone 仍共享底层内存。只遍历副本，避免再次触发上游访问器。 */
+function hasSharedMemory(value: unknown, seen: Set<object>): boolean {
+  if (value === null || typeof value !== "object" || seen.has(value)) return false;
+  if (value instanceof SharedArrayBuffer) return true;
+  if (ArrayBuffer.isView(value)) return value.buffer instanceof SharedArrayBuffer;
+  seen.add(value);
+  if (value instanceof Map || value instanceof Set) {
+    for (const entry of value) {
+      if (hasSharedMemory(entry, seen)) return true;
+    }
+    return false;
+  }
+  return Object.getOwnPropertyNames(value).some((key) =>
+    hasSharedMemory(Object.getOwnPropertyDescriptor(value, key)?.value, seen),
+  );
+}
 
-  const plan = planPhaseCompaction(event.messages, session.phaseDonor);
+function commitPhase(
+  event: GuardEventLike,
+  sessionID: string,
+  plan: PhaseCompactionPlan,
+  logs: LogEvent[],
+): void {
+  const kind = "compaction";
   if (plan.kind === "skip") {
-    await writeEvent(logger, {
+    logs.push({
       type: "fix-skipped",
       rule: PHASE_RULE,
-      sessionID: event.sessionID,
+      sessionID,
       kind,
       reason: plan.reason,
       ...plan.details,
@@ -280,10 +288,10 @@ async function handlePhase(
   }
 
   if (!applyPhaseRestore(event, plan)) {
-    await writeEvent(logger, {
+    logs.push({
       type: "fix-skipped",
       rule: PHASE_RULE,
-      sessionID: event.sessionID,
+      sessionID,
       kind,
       reason: "history-mismatch",
       messageCount: plan.messageCount,
@@ -293,10 +301,10 @@ async function handlePhase(
     return;
   }
 
-  await writeEvent(logger, {
+  logs.push({
     type: "fix",
     rule: PHASE_RULE,
-    sessionID: event.sessionID,
+    sessionID,
     kind,
     index: plan.messageIndex,
     partIndex: plan.partIndex,
@@ -714,16 +722,6 @@ async function writeEvent(logger: Logger, event: LogEvent): Promise<void> {
   } catch {
     // createLogger 已保证不 reject；这里再兜一层，防止注入的 logger 实现违约。
   }
-}
-
-function errorMessage(cause: unknown): string {
-  if (cause instanceof Error) return cause.message;
-  return String(cause);
-}
-
-function errorStack(cause: unknown): string | undefined {
-  if (!(cause instanceof Error) || !cause.stack) return undefined;
-  return cause.stack.length <= 4000 ? cause.stack : cause.stack.slice(0, 4000);
 }
 
 export function commonPrefixLength(left: string, right: string): number {

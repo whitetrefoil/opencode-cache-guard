@@ -42,6 +42,7 @@ bunx tsc --noEmit
   - A：`C === P 去掉 mem part` → 插回索引 `k`；
   - B：`C === P.slice(0, k)` → 追加到末尾；
   - 其他一律只记录，不修。mem 文本改变或索引移动只记 `memory-changed`，绝不覆盖新内容。
+- **mem 参照与出站隔离**：只用上游恰含一个记忆块的 system 深拷贝更新参照，复制失败则清空。自动修复单独复制记忆块，在快照和比对后一次性替换 `event.system`，只更新 `last`。所有请求同步提交状态后再等待日志。
 - **只补 `memory_context`**：尾段 part 丢失不修，留给 violation 记录与其他修复。
 - **phase 逻辑独立于 mem/通用快照**：donor 只从 `context` 建立；`compaction` 必须满足「donor 去掉 reminder part 后，逐消息、逐 part 精确等于当前公共前缀」才恢复；允许末尾追加任意新消息（当前不限制 suffix 的角色/类型）。
 - **每次 `context` 都在最早同步阶段重新判定 donor**：先清空旧 donor，只有成功确认新的合法唯一 donor 后才设置新值；`absent`、`ambiguous`、宿主形状异常、参与 phase 指纹的字段含无法精确编码的值等一律保持失效。该同步段位于任何 phase 检查抛错点和任何 await 之前，后续异常/并发交错不得留下旧 donor。`compaction`/`generate`/`title` 不建立、更新或清空 donor。
@@ -50,13 +51,14 @@ bunx tsc --noEmit
 - **phase 读取必须走严格描述符**：消息容器允许 SDK 类实例（如普通文本 `UserMessage`），不要求原型为 `Object.prototype`/`null`；字段与出站重建只使用自有可枚举数据属性，重建时保留原消息原型，并用 `Object.defineProperty` 复制键（含 `__proto__` 等自有数据键），不得通过 `{}` + 赋值触发继承 setter。part tag、metadata tag、content 数组及其索引仍严格读取；顶层 getter、访问器、空洞、稀疏数组、额外数组属性等一律视为无法精确检查并保守跳过。compaction 的扫描、前缀比对与出站构造必须复用同一份稳定快照，不得重新读取 `event.messages`；快照无法复制宿主字段（访问器、symbol 等）时跳过恢复，参与指纹的嵌套值仍严格拒绝访问器和特殊对象。
 - **phase 指纹使用独立严格编码**：Date、Map、Set、函数、symbol、循环引用，以及 ArrayBuffer/SharedArrayBuffer/TypedArray/DataView 等特殊对象/二进制媒体统一返回不支持并保守跳过；不得像共享 `stableStringify` 那样把不同非普通对象退化成 `{}` 或 `String()`。二进制媒体不做 base64/逐字节编码。共享 `hash.ts` 语义保持不变。
 - **phase 恢复只做两件事**：按原 text/metadata/synthetic/索引插回原消息；在全部既有消息后追加一条固定独立 user 提示。已有 reminder、无 donor、其他 part 改变、重排/截断、文本/索引/元数据变化或任何歧义一律跳过，绝不覆盖或重复注入。
-- **phase 出站替换必须原子**：基于判定阶段同一份稳定快照在本地构造完整的下一 `messages` 数组（替换 host + 追加 hint），最后一次性赋给 `event.messages`；guard 只负责这一次赋值，绝不重新读取 `event.messages`。任何快照或赋值失败都不得留下半修改。`MessageLike.content` 保持 readonly，只让 `GuardEventLike.messages` 属性可替换，不扩大其他只读类型。
+- **phase 出站替换必须原子**：基于判定阶段同一份稳定快照在本地构造完整的下一 `messages` 数组（替换 host + 追加 hint），最后一次性赋给 `event.messages`；guard 只负责这一次赋值，绝不重新读取 `event.messages`。任何快照或赋值失败都不得留下半修改。`MessageLike.content` 保持 readonly，`GuardEventLike` 仅允许替换 `messages` 和 `system` 两个出站数组。
 - **phase 出站修改必须在 `session.last`/快照与 `lastWithMemory` 更新之后**：恢复的 reminder 与临时提示不得进入 `RequestSnapshot`、普通 `last` 或 `phaseDonor`。
 - **已知 ephemeral cache 窄例外**：omo-slim 3.0.9 context 路径可能给最后一个非 volatile 消息的末 part 添加 `cache: { type: "ephemeral" }`；compaction bridge strip tagged part（含 reminder）、不补该标记。只有整份 donor 的 content 都符合 omo-slim 标记前要求的 part 数组形态时才允许该例外；混合字符串 content 不得因末消息带 marker 而容忍。donor 记录原始 part 索引，strip reminder 后的比较索引单独计算：仅当 marker 与 reminder 同宿主且位于其后时减一；marker 在 reminder 自身上时不建立对应位置。仅允许 donor 记录的该精确位置在 compaction 对应位置保持同一标记或完全没有 cache；其他 cache 类型、其他位置、其他 part/metadata/content 变化仍 `history-mismatch`。不得全局忽略 cache，也不得为既有消息额外补写 cache hint；恢复的 reminder part 仍按 donor 深拷贝原样插回。
 - **generate 的 phase 诊断只读**：phase 逻辑不得修改 event；仅在状态变化时写 `phase-diagnostic`，状态覆盖 `no-donor` / `reminder-present` / `reminder-missing-with-matching-prefix` / `history-mismatch`，只记计数类指标，不记提示词正文。该限制不改变既有 mem 修复：同一次 `generate` 仍可能修改 `system`。
 - **phase 提示消息形状**：追加的临时提示为 `{ role: "user", content: [{ type: "text", text }] }`，与安装的 `@opencode/ai` UserMessage/content 形状一致；不附加额外 metadata，也不把提示文本并入既有消息。
 - **首条请求只建基线、不记日志**（包括不记 `fix-skipped` 与 `phase-diagnostic`）。`no-baseline` 对每个 session 最多提示一次，避免刷屏。
 - **状态只在内存**：不持久化，LRU 上限 32；重启后首条请求重建基线。
+- **日志轮转与权限**：当前文件上限 10 MiB，保留 3 份备份。POSIX 专用目录权限 0700，文件 0600。异常正文和堆栈分别限制 1000 和 4000 字符，控制台摘要省略异常正文。
 - **日志包含提示词摘录**：单条 `violation` 控制在约 8KB 内；system 摘录每侧 ≤200 字符，消息摘录首尾各 ≤120 字符。
 - **范围控制**：插件只读写 `event.system`（mem 修复）与出站 `event.messages`（phase 恢复/提示）、自身内存状态与日志目录；测试只使用系统临时目录。除日志目录与测试临时目录外，不修改仓库外文件。
 

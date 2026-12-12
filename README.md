@@ -13,7 +13,7 @@
   - 任一条件不满足就写 `violation` 事件，并附首个分歧位置、长度和截断摘录。
 - 内置修复 `memory-context-restore`：
   - `opencode-mem` 只在 `context` hook 注入 `<memory_context>`，`generate`、`compaction` 等请求会丢失该 part；
-  - 仅当丢失形态可无歧义还原时，把上一轮同位置的 `memory_context` part 原样插回；
+  - 仅当丢失形态可无歧义还原时，按上游参照的位置插回 `memory_context` 的独立副本；
   - 文本被改变、位置移动、其余 system 也变化等情况只记录，不修复。
 - 试验性修复 `phase-reminder-restore`（面向 `oh-my-opencode-slim`）：
   - 只从正常 `context` 请求记录唯一的 synthetic phase reminder donor；任何不再是新合法唯一 donor 的 `context`（无 reminder、多个 reminder、宿主形状异常、含无法精确编码的值等）都会清空旧 donor；
@@ -55,8 +55,10 @@
 ~/.local/share/opencode/cache-guard/events.jsonl
 ```
 
-- 目录不存在时自动递归创建；每行一个 JSON 事件。
-- 每条事件同时通过 `console.warn` 输出一行摘要，可在 opencode 服务日志中直接看到。
+- 每行一个 JSON 事件。插件自动创建专用目录，在 POSIX 系统上将目录权限收紧到 `0700`、日志和备份权限收紧到 `0600`。
+- 追加下一条记录将超过 10 MiB 时先轮转，保留最近 3 份备份（`events.jsonl.1` 最新）。首次轮转前已超限的旧日志会整份转为备份。单条超限时跳过并报告错误。
+- 同一进程内共享写入队列，多个独立进程同时轮转同一文件时仍可能丢失日志。
+- 每条事件同时通过 `console.warn` 输出一行摘要，可在 opencode 服务日志中直接看到。错误摘要省略异常正文，JSONL 内的异常信息最多 1000 字符，堆栈最多 4000 字符。
 - 日志写入失败只输出 `console.error`，不会让请求失败，也不会中断插件。
 - `violation` 单条事件控制在约 8KB 内：system 分歧点前后各最多 200 字符，消息摘录首尾各最多 120 字符；消息正文只存哈希与轻量摘录，不存全文。
 - **日志会包含提示词片段的摘录，按敏感数据处理。**
@@ -93,20 +95,22 @@
 
 识别 `memory_context` part：**整段即块**——`part.text` 去除首尾空白后以 `<memory_context>` 开头、以 `</memory_context>` 结尾（与 opencode-mem 的独立 part 注入格式一致）。指令文档中引用的模板文本（标签嵌在长文本中间）不会被误判。
 
-设 `P` 为最近一次恰含一个 mem part 的请求的 system（修复后状态），`k` 为该 part 的索引；`C` 为当前请求的 system：
+设 `P` 为上游最近一次恰含一个 mem part 的 system 独立快照（修复前），`k` 为该 part 的索引；`C` 为当前请求的 system：
 
 - `C` 恰有一个 mem part：
   - 文本与 `P[k]` 相同且索引相同：正常，不处理；
   - 文本不同：记录 `memory-changed(text)`，**不修复**；
   - 文本相同但索引不同：记录 `memory-changed(index)`，**不修复**。
 - `C` 没有 mem part：
-  - **情形 A**：`C.length === P.length - 1`，且 `C` 等于 `P` 去掉第 `k` 项：把 `P[k]` 原对象插回索引 `k`；
-  - **情形 B**（失败案例形态）：`C.length === k`，且 `C` 等于 `P.slice(0, k)`，即 mem 及其后 part 一并丢失：把 `P[k]` 追加到 `C` 末尾；
+  - **情形 A**：`C.length === P.length - 1`，且 `C` 等于 `P` 去掉第 `k` 项：把 `P[k]` 的副本插回索引 `k`；
+  - **情形 B**（失败案例形态）：`C.length === k`，且 `C` 等于 `P.slice(0, k)`，即 mem 及其后 part 一并丢失：把 `P[k]` 的副本追加到 `C` 末尾；
   - 其他情况（其余 system 也变了）：只记录 `fix-skipped(system-mismatch)`，不修复。
 - 没有 `lastWithMemory`：不修复，只提示一次 `no-baseline`。
 - 参照中的 mem part 不唯一，或当前有多个 mem part：不修复，记录对应 `fix-skipped`。
 
-修复直接修改 hook 事件的 `event.system`，并复用上一轮的 part 对象（保留 cache 等字段）。修复后更新 `last` 与 `lastWithMemory`。修复判定独立于 messages 追加性。
+修复时先在本地构造新数组，保留记忆块的 cache 和 metadata。快照和比对完成后一次性替换 `event.system`，同步提交状态，再等待写日志。同一会话按 hook 调用顺序更新，避免日志等待造成状态回滚。修复判定独立于 messages 追加性。
+
+`last` 记录修复后的请求。`lastWithMemory` 只由上游恰含一个记忆块的请求更新，无法深拷贝或包含共享内存时清空旧参照。例如预热请求按情形 B 补回记忆后，完整尾段仍保留在参照中，后续压缩请求可以按情形 A 修复。
 
 ### 明确不修复的情况
 

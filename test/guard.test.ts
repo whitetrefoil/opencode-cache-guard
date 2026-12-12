@@ -134,7 +134,7 @@ describe("前缀追加监控", () => {
 });
 
 describe("memory_context 修复", () => {
-  test("情形 A：只丢失 mem part 时按原索引插回原对象，silent 恢复", async () => {
+  test("情形 A：只丢失 mem part 时按原索引插回独立副本", async () => {
     const harness = createHarness();
     const { core, memory, tail } = caseParts();
 
@@ -160,7 +160,7 @@ describe("memory_context 修复", () => {
     expect(diagnostic.taggedPartCount).toBe(0);
 
     expect(warm.system).toHaveLength(3);
-    expect(warm.system[1]).toBe(memory);
+    expect(warm.system[1]).toEqual(memory);
     expect(warm.system.map((part) => part.text)).toEqual([core.text, memory.text, tail.text]);
 
     // 修复后系统与上一条完全一致，且消息只追加，因此没有 violation，也不新增任何日志。
@@ -202,7 +202,7 @@ describe("memory_context 修复", () => {
     expect(fix.index).toBe(1);
     expect(fix.shape).toBe("B");
     expect(warm.system).toHaveLength(2);
-    expect(warm.system[1]).toBe(memory);
+    expect(warm.system[1]).toEqual(memory);
 
     const violation = harness.events[1]!;
     expect(violation.fixed).toBe(true);
@@ -212,18 +212,18 @@ describe("memory_context 修复", () => {
     expect(asRecord(system.prev).textLength).toBe(tail.text.length);
     expect(system.curr).toBeNull();
 
-    // 修复后的状态成为新的 last/lastWithMemory。
+    // last 记录实际出站，修复参照保留完整尾段。
     const entry = harness.state.get("ses_test");
     expect(entry?.last?.system).toHaveLength(2);
-    expect(entry?.lastWithMemory?.parts).toHaveLength(2);
+    expect(entry?.lastWithMemory?.parts).toHaveLength(3);
     expect(entry?.lastWithMemory?.memIndex).toBe(1);
 
-    // 再次丢失时基于更新后的参照恢复，且不再产生 system violation。
+    // 再次丢失时基于原始参照恢复，且不再产生 system violation。
     const warmAgain = makeEvent([core], [userText("一")]);
     await harness.guard.handle(warmAgain, "context");
     expect(eventTypes(harness.events)).toEqual(["fix", "violation", "fix"]);
     expect(warmAgain.system).toHaveLength(2);
-    expect(warmAgain.system[1]).toBe(memory);
+    expect(warmAgain.system[1]).toEqual(memory);
   });
 
   test("memory_context 文本改变时只记录 memory-changed，不修复，并更新参照", async () => {
@@ -251,7 +251,7 @@ describe("memory_context 修复", () => {
     // 参照已更新为 memoryB；下一轮只缺 mem 时插回的是 memoryB。
     const warm = makeEvent([core, tail], [userText("一")]);
     await harness.guard.handle(warm, "context");
-    expect(warm.system[1]).toBe(memoryB);
+    expect(warm.system[1]).toEqual(memoryB);
     expect(eventTypes(harness.events).slice(-1)).toEqual(["fix"]);
   });
 
@@ -430,5 +430,97 @@ describe("mem part 识别抗引用干扰", () => {
     ]);
     // 修复后 system 与上一轮完全一致、消息只追加：不应有 violation。
     expect(harness.events.some((event) => event.type === "violation")).toBe(false);
+  });
+});
+
+describe("记忆基线隔离与同步提交", () => {
+  test("同一会话交错写日志时按调用顺序更新状态", async () => {
+    const { guard, state } = createHarness();
+    const { core, memory } = caseParts();
+    await guard.handle(makeEvent([core, memory]), "context");
+    const first = guard.handle(makeEvent([core, memoryPart("先到")]), "context");
+    const second = guard.handle(makeEvent([core, memory]), "context");
+    await Promise.all([first, second]);
+    expect(state.get("ses_test")?.last?.system[1]?.text).toBe(memory.text);
+    const next = makeEvent([core]);
+    await guard.handle(next, "generate");
+    expect(next.system[1]).toEqual(memory);
+  });
+
+  test("上游和出站对象的嵌套修改均不污染参照", async () => {
+    const { guard } = createHarness();
+    const { core, memory } = caseParts();
+    const source = { ...memory, cache: { type: "ephemeral" }, metadata: { nested: [1] } };
+    const expected = structuredClone(source);
+    await guard.handle(makeEvent([core, source]), "context");
+    source.text = memoryPart("后改").text;
+    source.cache.type = "changed";
+    const warm = makeEvent([core]);
+    await guard.handle(warm, "generate");
+    expect(warm.system[1]).toEqual(expected);
+    (warm.system[1] as typeof source).metadata.nested.push(2);
+    const next = makeEvent([core]);
+    await guard.handle(next, "generate");
+    expect(next.system[1]).toEqual(expected);
+  });
+
+  test("先丢失尾段再恢复尾段时仍可按情形 A 修复", async () => {
+    const { guard } = createHarness();
+    const { core, memory, tail } = caseParts();
+    await guard.handle(makeEvent([core, memory, tail]), "context");
+    await guard.handle(makeEvent([core]), "generate");
+    const next = makeEvent([core, tail]);
+    await guard.handle(next, "compaction");
+    expect(next.system).toEqual([core, memory, tail]);
+  });
+
+  test("新记忆无法复制时作废旧参照", async () => {
+    const { guard, state } = createHarness();
+    const { core, memory } = caseParts();
+    await guard.handle(makeEvent([core, memory]), "context");
+    const bad = { ...memoryPart("新"), metadata: { unsupported: () => 1 } };
+    await guard.handle(makeEvent([core, bad]), "context");
+    expect(state.get("ses_test")?.lastWithMemory).toBeUndefined();
+    const next = makeEvent([core]);
+    await guard.handle(next, "generate");
+    expect(next.system).toEqual([core]);
+  });
+
+  test("共享缓冲区及嵌套视图无法隔离时不建立参照", async () => {
+    const { guard, state } = createHarness();
+    const { core, memory } = caseParts();
+    const buffer = new SharedArrayBuffer(8);
+    for (const data of [buffer, new Map([["数据", new Uint8Array(buffer)]])]) {
+      await guard.handle(makeEvent([core, { ...memory, metadata: { data } }]), "context");
+      expect(state.get("ses_test")?.lastWithMemory).toBeUndefined();
+    }
+  });
+
+  test("快照或赋值失败时保持原请求和上次快照，且不报修复成功", async () => {
+    const { guard, state, events } = createHarness();
+    const { core, memory } = caseParts();
+    await guard.handle(makeEvent([core, memory]), "context");
+    const previous = state.get("ses_test")?.last;
+    const bad = makeEvent([core], [{ role: "user", get content() { throw new Error("读取失败"); } }]);
+    const locked = makeEvent([core]);
+    Object.freeze(locked);
+    for (const event of [bad, locked]) {
+      await guard.handle(event, "generate");
+      expect(event.system).toEqual([core]);
+      expect(state.get("ses_test")?.last).toBe(previous);
+    }
+    expect(eventTypes(events)).toEqual(["error", "error"]);
+  });
+
+  test("会话标识和异常对象本身不可读时仍放行", async () => {
+    const { guard, events } = createHarness();
+    const bad = makeEvent([]);
+    Object.defineProperty(bad, "sessionID", { get() { throw Object.create(null); } });
+    await expect(guard.handle(bad, "context")).resolves.toBeUndefined();
+    const cause = new Error("失败");
+    Object.defineProperty(cause, "stack", { get() { throw new Error("不可读"); } });
+    const broken = makeEvent([], [{ role: "user", get content() { throw cause; } }]);
+    await expect(guard.handle(broken, "title")).resolves.toBeUndefined();
+    expect(eventTypes(events)).toEqual(["error", "error"]);
   });
 });
