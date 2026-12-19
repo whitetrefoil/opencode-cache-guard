@@ -44,6 +44,63 @@ export interface PhaseEphemeralCache {
   readonly fingerprintWithoutCache: string;
 }
 
+/** history-mismatch 首异诊断的字段/原因类别枚举；只记录元信息，不含提示词正文。 */
+export type PhaseMismatchReason =
+  | "role"
+  | "id"
+  | "native"
+  | "providerMetadata"
+  | "content-shape"
+  | "part-count"
+  | "part-type"
+  | "part-text"
+  | "part-metadata"
+  | "part-synthetic"
+  | "part-cache"
+  | "part-native"
+  | "part-other"
+  | "unsupported-value"
+  | "truncated"
+  | "host-shape"
+  | "invalid-shape"
+  | "commit-failed"
+  | "unknown";
+
+/** 首个不匹配位置的诊断字段；消息级字段/截断/无效形状时 partIndex 为 null。 */
+export interface PhaseMismatchDetails {
+  readonly firstMismatchMessageIndex: number | null;
+  readonly firstMismatchPartIndex: number | null;
+  readonly firstMismatchReason: PhaseMismatchReason;
+}
+
+/**
+ * part 级诊断签名：只存已知字段的独立哈希与其余键的聚合哈希。
+ * 字段哈希用「absent」区分属性缺失与显式 undefined，不保留任何正文。
+ */
+export type PhasePartSignature =
+  | {
+      readonly kind: "fields";
+      readonly type: string;
+      readonly text: string;
+      readonly metadata: string;
+      readonly cache: string;
+      readonly synthetic: string;
+      readonly native: string;
+      readonly other: string;
+    }
+  | { readonly kind: "encoded"; readonly token: string };
+
+/** 消息级诊断签名：只存各参与 phase 指纹字段的哈希，用于定位首个不一致字段。 */
+export interface PhaseMessageSignature {
+  readonly contentIsArray: boolean;
+  readonly role: string;
+  readonly id: string;
+  readonly native: string;
+  readonly providerMetadata: string;
+  /** 已按比较形态排除 reminder part；只用于诊断，不参与既有匹配判定。 */
+  readonly parts: readonly PhasePartSignature[];
+}
+
 /** donor 中的 reminder part 深拷贝。保留 text、metadata、synthetic 等全部字段。 */
 export interface PhaseDonor {
   /** reminder 所在消息索引。 */
@@ -65,6 +122,8 @@ export interface PhaseDonor {
   readonly partFingerprint: string;
   /** 已知 request-scoped ephemeral cache 标记的窄例外；仅该位置允许有/无差异。 */
   readonly ephemeralCache?: PhaseEphemeralCache;
+  /** 逐消息字段级诊断签名；仅用于 history-mismatch 日志，不参与判定。 */
+  readonly signatures?: readonly PhaseMessageSignature[];
 }
 
 export type PhaseSourceInspection =
@@ -335,6 +394,9 @@ export interface PhaseSkipDetails {
   readonly commonMessageCount?: number;
   readonly truncated?: boolean;
   readonly hostShapeOk?: boolean;
+  readonly firstMismatchMessageIndex?: number | null;
+  readonly firstMismatchPartIndex?: number | null;
+  readonly firstMismatchReason?: PhaseMismatchReason;
 }
 
 export type PhaseCompactionPlan =
@@ -488,6 +550,28 @@ export function inspectPhaseSource(messages: readonly MessageLike[]): PhaseSourc
     };
   }
 
+  // 诊断签名在所有 donor 合法性、前缀指纹与窄例外判定完成后再采集；
+  // 采集失败只让诊断退化为 unknown，绝不改变 donor 是否建立或既有判定。
+  let signatures: PhaseMessageSignature[] | undefined;
+  try {
+    const captured: PhaseMessageSignature[] = [];
+    let complete = true;
+    for (let messageIndex = 0; messageIndex < snapshots.value.length; messageIndex += 1) {
+      const result = capturePhaseMessageSignature(
+        snapshots.value[messageIndex]!,
+        messageIndex === location.messageIndex ? { skipPartIndex: location.partIndex } : {},
+      );
+      if (!result.ok) {
+        complete = false;
+        break;
+      }
+      captured.push(result.signature);
+    }
+    if (complete) signatures = captured;
+  } catch {
+    signatures = undefined;
+  }
+
   return {
     kind: "donor",
     donor: {
@@ -499,6 +583,7 @@ export function inspectPhaseSource(messages: readonly MessageLike[]): PhaseSourc
       prefix,
       partFingerprint,
       ephemeralCache,
+      signatures,
     },
   };
 }
@@ -686,7 +771,11 @@ export function planPhaseCompaction(
     return {
       kind: "skip",
       reason: "history-mismatch",
-      details: { messageCount, taggedPartCount: 0 },
+      details: {
+        messageCount,
+        taggedPartCount: 0,
+        ...phaseMismatchDetails(null, null, "invalid-shape"),
+      },
     };
   }
 
@@ -694,7 +783,11 @@ export function planPhaseCompaction(
     return {
       kind: "skip",
       reason: "history-mismatch",
-      details: { messageCount, taggedPartCount: 0 },
+      details: {
+        messageCount,
+        taggedPartCount: 0,
+        ...phaseMismatchDetails(null, null, "invalid-shape"),
+      },
     };
   }
 
@@ -712,7 +805,18 @@ export function planPhaseCompaction(
   };
 
   if (!match.matched) {
-    return { kind: "skip", reason: "history-mismatch", details: detailsBase };
+    // 首异诊断复用同一份稳定快照与 donor 哈希签名，只写索引/类别元信息。
+    const mismatch = diagnosePhasePrefixMismatch(
+      messageSnapshots,
+      donor,
+      match.commonMessageCount,
+      match.truncated,
+    );
+    return {
+      kind: "skip",
+      reason: "history-mismatch",
+      details: { ...detailsBase, ...mismatch },
+    };
   }
 
   const host = messageSnapshots[donor.messageIndex];
@@ -729,7 +833,11 @@ export function planPhaseCompaction(
     return {
       kind: "skip",
       reason: "history-mismatch",
-      details: { ...detailsBase, hostShapeOk: false },
+      details: {
+        ...detailsBase,
+        hostShapeOk: false,
+        ...phaseMismatchDetails(donor.messageIndex, donor.partIndex, "host-shape"),
+      },
     };
   }
 
@@ -751,7 +859,11 @@ export function planPhaseCompaction(
     return {
       kind: "skip",
       reason: "history-mismatch",
-      details: { ...detailsBase, hostShapeOk: false },
+      details: {
+        ...detailsBase,
+        hostShapeOk: false,
+        ...phaseMismatchDetails(donor.messageIndex, donor.partIndex, "host-shape"),
+      },
     };
   }
 
@@ -997,6 +1109,279 @@ function encodePhasePlainRecord(
   }
   stack.delete(record);
   return `o{${entries.join(",")}}`;
+}
+
+type PhaseSignatureCapture =
+  | { readonly ok: true; readonly signature: PhaseMessageSignature }
+  | {
+      readonly ok: false;
+      readonly field: "role" | "id" | "native" | "providerMetadata" | null;
+      readonly partIndex: number | null;
+    };
+
+const PHASE_ABSENT_TOKEN = "absent";
+const PHASE_KNOWN_PART_FIELDS = new Set([
+  "type",
+  "text",
+  "metadata",
+  "synthetic",
+  "cache",
+  "native",
+]);
+
+/** 编码单个值并哈希；失败或不可精确编码时返回 undefined。 */
+function phaseValueToken(value: unknown): string | undefined {
+  try {
+    const encoded = encodePhaseValue(value, new Set<object>());
+    return encoded === undefined ? undefined : sha256(encoded);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 读取 part 普通对象上的一个顶层字段并哈希。
+ * 属性缺失用固定 token 与显式 undefined 区分；访问器/不可枚举属性保守返回 undefined。
+ */
+function phasePartFieldToken(
+  record: Record<string, unknown>,
+  name: string,
+  stack: Set<object>,
+): string | undefined {
+  const descriptor = Object.getOwnPropertyDescriptor(record, name);
+  if (!descriptor) return PHASE_ABSENT_TOKEN;
+  if (!descriptor.enumerable || !("value" in descriptor)) return undefined;
+  const encoded = encodePhaseValue(descriptor.value, stack);
+  return encoded === undefined ? undefined : sha256(encoded);
+}
+
+/**
+ * 构造 part 级诊断签名。string 与单个 text part 按既有指纹规则归一化；
+ * Date、函数、symbol、访问器、循环引用、特殊对象等无法精确编码时返回 undefined。
+ */
+function phasePartSignature(part: unknown): PhasePartSignature | undefined {
+  try {
+    if (typeof part === "string") {
+      const type = phaseValueToken("text");
+      const text = phaseValueToken(part);
+      if (type === undefined || text === undefined) return undefined;
+      return {
+        kind: "fields",
+        type,
+        text,
+        metadata: PHASE_ABSENT_TOKEN,
+        synthetic: PHASE_ABSENT_TOKEN,
+        cache: PHASE_ABSENT_TOKEN,
+        native: PHASE_ABSENT_TOKEN,
+        other: PHASE_ABSENT_TOKEN,
+      };
+    }
+
+    if (!isPlainRecord(part)) {
+      const encoded = encodePhaseValue(part, new Set<object>());
+      return encoded === undefined ? undefined : { kind: "encoded", token: sha256(encoded) };
+    }
+
+    if (Object.getOwnPropertySymbols(part).length > 0) return undefined;
+    const names = Object.getOwnPropertyNames(part);
+    for (const name of names) {
+      const descriptor = Object.getOwnPropertyDescriptor(part, name);
+      if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return undefined;
+    }
+
+    const stack = new Set<object>([part]);
+    const type = phasePartFieldToken(part, "type", stack);
+    const text = phasePartFieldToken(part, "text", stack);
+    const metadata = phasePartFieldToken(part, "metadata", stack);
+    const synthetic = phasePartFieldToken(part, "synthetic", stack);
+    const cache = phasePartFieldToken(part, "cache", stack);
+    const native = phasePartFieldToken(part, "native", stack);
+    if (
+      type === undefined ||
+      text === undefined ||
+      metadata === undefined ||
+      synthetic === undefined ||
+      cache === undefined ||
+      native === undefined
+    ) {
+      return undefined;
+    }
+
+    const otherNames = names.filter((name) => !PHASE_KNOWN_PART_FIELDS.has(name)).sort();
+    let other = PHASE_ABSENT_TOKEN;
+    if (otherNames.length > 0) {
+      const entries: string[] = [];
+      for (const name of otherNames) {
+        const descriptor = Object.getOwnPropertyDescriptor(part, name)!;
+        const encoded = encodePhaseValue(descriptor.value, stack);
+        if (encoded === undefined) return undefined;
+        entries.push(`${JSON.stringify(name)}:${encoded}`);
+      }
+      other = sha256(`o{${entries.join(",")}}`);
+    }
+
+    return { kind: "fields", type, text, metadata, cache, synthetic, native, other };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 从已有的稳定消息快照采集诊断签名，不重新读取 event.messages。
+ * 失败时返回定位信息，供 unsupported-value 诊断使用；绝不抛错。
+ */
+function capturePhaseMessageSignature(
+  snapshot: PhaseMessageSnapshot,
+  options: { readonly skipPartIndex?: number } = {},
+): PhaseSignatureCapture {
+  try {
+    const role = phaseValueToken(snapshot.fields.role);
+    if (role === undefined) return { ok: false, field: "role", partIndex: null };
+    const id = phaseValueToken(snapshot.fields.id);
+    if (id === undefined) return { ok: false, field: "id", partIndex: null };
+    const native = phaseValueToken(snapshot.fields.native);
+    if (native === undefined) return { ok: false, field: "native", partIndex: null };
+    const providerMetadata = phaseValueToken(snapshot.fields.providerMetadata);
+    if (providerMetadata === undefined) {
+      return { ok: false, field: "providerMetadata", partIndex: null };
+    }
+
+    const parts: PhasePartSignature[] = [];
+    for (let index = 0; index < snapshot.parts.length; index += 1) {
+      if (options.skipPartIndex !== undefined && index === options.skipPartIndex) continue;
+      const part = phasePartSignature(snapshot.parts[index]);
+      if (part === undefined) return { ok: false, field: null, partIndex: index };
+      parts.push(part);
+    }
+
+    return {
+      ok: true,
+      signature: {
+        contentIsArray: snapshot.contentIsArray,
+        role,
+        id,
+        native,
+        providerMetadata,
+        parts,
+      },
+    };
+  } catch {
+    return { ok: false, field: null, partIndex: null };
+  }
+}
+
+function phaseMismatchDetails(
+  messageIndex: number | null,
+  partIndex: number | null,
+  reason: PhaseMismatchReason,
+): PhaseMismatchDetails {
+  return {
+    firstMismatchMessageIndex: messageIndex,
+    firstMismatchPartIndex: partIndex,
+    firstMismatchReason: reason,
+  };
+}
+
+function comparePhasePartSignatures(
+  donorPart: PhasePartSignature,
+  currentPart: PhasePartSignature,
+  ignoreEphemeralCache: boolean,
+): PhaseMismatchReason | undefined {
+  if (donorPart.kind === "encoded" && currentPart.kind === "encoded") {
+    return donorPart.token === currentPart.token ? undefined : "part-other";
+  }
+  if (donorPart.kind !== "fields" || currentPart.kind !== "fields") return "part-other";
+
+  if (donorPart.type !== currentPart.type) return "part-type";
+  if (donorPart.text !== currentPart.text) return "part-text";
+  if (donorPart.metadata !== currentPart.metadata) return "part-metadata";
+  if (donorPart.synthetic !== currentPart.synthetic) return "part-synthetic";
+  if (donorPart.cache !== currentPart.cache) {
+    const allowedAbsent = ignoreEphemeralCache && currentPart.cache === PHASE_ABSENT_TOKEN;
+    if (!allowedAbsent) return "part-cache";
+  }
+  if (donorPart.native !== currentPart.native) return "part-native";
+  if (donorPart.other !== currentPart.other) return "part-other";
+  return undefined;
+}
+
+function classifyPhaseMessageMismatch(
+  donorSignature: PhaseMessageSignature,
+  currentSignature: PhaseMessageSignature,
+  messageIndex: number,
+  donor: PhaseDonor,
+): PhaseMismatchDetails {
+  // 消息级字段按固定顺序比较：role → id → native → providerMetadata。
+  if (donorSignature.role !== currentSignature.role) {
+    return phaseMismatchDetails(messageIndex, null, "role");
+  }
+  if (donorSignature.id !== currentSignature.id) {
+    return phaseMismatchDetails(messageIndex, null, "id");
+  }
+  if (donorSignature.native !== currentSignature.native) {
+    return phaseMismatchDetails(messageIndex, null, "native");
+  }
+  if (donorSignature.providerMetadata !== currentSignature.providerMetadata) {
+    return phaseMismatchDetails(messageIndex, null, "providerMetadata");
+  }
+
+  const ignorePartIndex =
+    donor.ephemeralCache && donor.ephemeralCache.messageIndex === messageIndex
+      ? donor.ephemeralCache.comparisonPartIndex
+      : undefined;
+  const commonPartCount = Math.min(
+    donorSignature.parts.length,
+    currentSignature.parts.length,
+  );
+  for (let partIndex = 0; partIndex < commonPartCount; partIndex += 1) {
+    const diff = comparePhasePartSignatures(
+      donorSignature.parts[partIndex]!,
+      currentSignature.parts[partIndex]!,
+      partIndex === ignorePartIndex,
+    );
+    if (diff !== undefined) return phaseMismatchDetails(messageIndex, partIndex, diff);
+  }
+
+  if (donorSignature.parts.length !== currentSignature.parts.length) {
+    const reason: PhaseMismatchReason =
+      donorSignature.contentIsArray !== currentSignature.contentIsArray
+        ? "content-shape"
+        : "part-count";
+    return phaseMismatchDetails(messageIndex, commonPartCount, reason);
+  }
+
+  return phaseMismatchDetails(messageIndex, null, "unknown");
+}
+
+/**
+ * 基于既有稳定快照定位首个不匹配位置。
+ * 只读取快照和 donor 中的哈希签名，不记录正文；任何诊断失败退化为 unknown，不抛错。
+ */
+function diagnosePhasePrefixMismatch(
+  snapshots: readonly PhaseMessageSnapshot[],
+  donor: PhaseDonor,
+  commonMessageCount: number,
+  truncated: boolean,
+): PhaseMismatchDetails {
+  try {
+    if (truncated) {
+      return phaseMismatchDetails(commonMessageCount, null, "truncated");
+    }
+    const messageIndex = commonMessageCount;
+    const snapshot = snapshots[messageIndex];
+    const donorSignature = donor.signatures?.[messageIndex];
+    if (!snapshot || !donorSignature) {
+      return phaseMismatchDetails(messageIndex, null, "unknown");
+    }
+
+    const current = capturePhaseMessageSignature(snapshot);
+    if (!current.ok) {
+      return phaseMismatchDetails(messageIndex, current.partIndex, "unsupported-value");
+    }
+    return classifyPhaseMessageMismatch(donorSignature, current.signature, messageIndex, donor);
+  } catch {
+    return phaseMismatchDetails(commonMessageCount, null, "unknown");
+  }
 }
 
 function clonePhasePart(part: unknown): Record<string, unknown> | undefined {

@@ -102,7 +102,7 @@ bunx tsc --noEmit
   - phase 规则：`rule: "phase-reminder-restore"`、`kind: "compaction"`、`index`（消息索引）、`partIndex`、`messageCount`、`reminderTextLength`、`hintAppended`。
 - `fix-skipped`：
   - mem 规则 reason：`no-baseline` / `system-mismatch` / `multiple-memory-parts` / `ambiguous-baseline`；
-  - phase 规则 reason：`no-donor` / `reminder-present` / `history-mismatch`；附 `messageCount`、`taggedPartCount`、donor 索引与 `commonMessageCount`/`truncated` 等计数指标。
+  - phase 规则 reason：`no-donor` / `reminder-present` / `history-mismatch`；附 `messageCount`、`taggedPartCount`、donor 索引与 `commonMessageCount`/`truncated` 等计数指标；`history-mismatch` 另含首异诊断 `firstMismatchMessageIndex`、`firstMismatchPartIndex`（消息级字段、截断或整体无效时为 `null`）、`firstMismatchReason`（`role`/`id`/`native`/`providerMetadata`/`content-shape`/`part-count`/`part-type`/`part-text`/`part-metadata`/`part-synthetic`/`part-cache`/`part-native`/`part-other`/`unsupported-value`/`truncated`/`host-shape`/`invalid-shape`/`commit-failed`/`unknown`），只记索引与原因类别，不含提示词正文。
 - `phase-diagnostic`：`kind: "generate"`、`status` ∈ `no-donor` / `reminder-present` / `reminder-missing-with-matching-prefix` / `history-mismatch`，以及 `messageCount`、`taggedPartCount`、`donorMessageCount`、`donorMessageIndex`、`donorPartIndex`、`commonMessageCount`、`truncated`；相同状态不重复写。
 - `warning`：`code: "plugin-order"`。
 - `error`：`scope`、`message`、`stack`。

@@ -297,6 +297,9 @@ function commitPhase(
       messageCount: plan.messageCount,
       taggedPartCount: 0,
       hostShapeOk: false,
+      firstMismatchMessageIndex: null,
+      firstMismatchPartIndex: null,
+      firstMismatchReason: "commit-failed",
     });
     return;
   }

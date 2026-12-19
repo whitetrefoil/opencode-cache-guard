@@ -70,7 +70,7 @@
 | `violation` | 相邻请求的 system 不完全相同，或 messages 不是纯末尾追加 | `sessionID`、`kind`、`prevKind`、`agent`、`model`、`systemChanged`、`messagesChanged`、`system`、`messages`、`fixed` |
 | `memory-changed` | 当前请求恰有一个 `memory_context`，但文本改变或索引移动 | `reason: "text" \| "index"`、`prevIndex`、`currIndex`、长度与摘录 |
 | `fix` | 命中可安全恢复的 `memory_context` 或 phase reminder 丢失形态并已恢复 | `rule`、`kind`、`index`（phase 规则为消息索引）；mem 规则另有 `memTextLength`、`shape`，phase 规则另有 `partIndex`、`messageCount`、`reminderTextLength`、`hintAppended` |
-| `fix-skipped` | 检测到 mem/phase 丢失或异常，但不能安全修复 | `rule`、`reason`；mem 规则 reason：`no-baseline`、`system-mismatch`、`multiple-memory-parts`、`ambiguous-baseline`；phase 规则 reason：`no-donor`、`reminder-present`、`history-mismatch` |
+| `fix-skipped` | 检测到 mem/phase 丢失或异常，但不能安全修复 | `rule`、`reason`；mem 规则 reason：`no-baseline`、`system-mismatch`、`multiple-memory-parts`、`ambiguous-baseline`；phase 规则 reason：`no-donor`、`reminder-present`、`history-mismatch`；phase 的 `history-mismatch` 另含 `firstMismatchMessageIndex`、`firstMismatchPartIndex`（消息级字段、截断或整体无效时为 `null`）、`firstMismatchReason`（`role`/`id`/`native`/`providerMetadata`/`content-shape`/`part-count`/`part-type`/`part-text`/`part-metadata`/`part-synthetic`/`part-cache`/`part-native`/`part-other`/`unsupported-value`/`truncated`/`host-shape`/`invalid-shape`/`commit-failed`/`unknown`），只记索引与原因类别，不含提示词正文 |
 | `phase-diagnostic` | `generate` 请求的 phase 只读诊断（仅状态变化时写一次） | `status`：`no-donor`、`reminder-present`、`reminder-missing-with-matching-prefix`、`history-mismatch`；`messageCount`、`taggedPartCount`、`donorMessageCount`、`donorMessageIndex`、`donorPartIndex`、`commonMessageCount`、`truncated` |
 | `warning` | 插件顺序等环境警告 | `code: "plugin-order"`、`index`、`total` |
 | `error` | hook 或 setup 内部错误（已捕获，请求继续放行） | `scope`、`message`、`stack` |

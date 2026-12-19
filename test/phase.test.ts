@@ -1518,6 +1518,235 @@ describe("phase 消息容器与出站快照", () => {
   });
 });
 
+describe("phase history-mismatch 首异诊断", () => {
+  function expectMismatch(
+    skipped: Record<string, unknown> | undefined,
+    expected: {
+      readonly messageIndex: number | null;
+      readonly partIndex: number | null;
+      readonly reason: string;
+    },
+  ): void {
+    expect(skipped?.reason).toBe("history-mismatch");
+    expect(skipped?.firstMismatchMessageIndex).toBe(expected.messageIndex);
+    expect(skipped?.firstMismatchPartIndex).toBe(expected.partIndex);
+    expect(skipped?.firstMismatchReason).toBe(expected.reason);
+  }
+
+  test("消息级字段不匹配时定位到消息索引与字段类别", async () => {
+    const { core } = caseParts();
+    const donorMessages: MessageLike[] = [
+      {
+        ...hostUserText("请实现功能", reminderPart()),
+        id: "msg_user_1",
+        native: { test: { trace: "a" } },
+      },
+      { ...assistantText("先看代码"), id: "msg_assistant_1" },
+      { ...userText("继续"), id: "msg_user_2" },
+    ];
+    const baseCompaction: MessageLike[] = [
+      {
+        ...strippedHost("请实现功能"),
+        id: "msg_user_1",
+        native: { test: { trace: "a" } },
+      },
+      { ...assistantText("先看代码"), id: "msg_assistant_1" },
+      { ...userText("继续"), id: "msg_user_2" },
+    ];
+
+    const cases: Array<{
+      readonly title: string;
+      readonly messages: MessageLike[];
+      readonly messageIndex: number;
+      readonly reason: string;
+    }> = [
+      {
+        title: "role 改变",
+        messages: [{ ...baseCompaction[0]!, role: "assistant" }, baseCompaction[1]!, baseCompaction[2]!],
+        messageIndex: 0,
+        reason: "role",
+      },
+      {
+        title: "id 改变",
+        messages: [
+          baseCompaction[0]!,
+          { ...baseCompaction[1]!, id: "msg_assistant_changed" },
+          baseCompaction[2]!,
+        ],
+        messageIndex: 1,
+        reason: "id",
+      },
+      {
+        title: "native 改变",
+        messages: [
+          baseCompaction[0]!,
+          { ...baseCompaction[1]!, native: { test: { trace: "b" } } },
+          baseCompaction[2]!,
+        ],
+        messageIndex: 1,
+        reason: "native",
+      },
+      {
+        title: "providerMetadata 改变",
+        messages: [
+          baseCompaction[0]!,
+          { ...baseCompaction[1]!, providerMetadata: { test: { trace: "c" } } },
+          baseCompaction[2]!,
+        ],
+        messageIndex: 1,
+        reason: "providerMetadata",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const harness = createHarness();
+      await harness.guard.handle(makeEvent([core], donorMessages), "context");
+      const compaction = makeEvent([core], testCase.messages);
+      await harness.guard.handle(compaction, "compaction");
+      expectMismatch(phaseSkip(harness), {
+        messageIndex: testCase.messageIndex,
+        partIndex: null,
+        reason: testCase.reason,
+      });
+      expect(phaseFix(harness)).toBeUndefined();
+    }
+  });
+
+  test("part 级字段不匹配时定位到 strip 后 part 索引与类别", async () => {
+    const { core } = caseParts();
+    const donorMessages: MessageLike[] = [
+      message("user", [
+        { type: "text", text: "前置" },
+        reminderPart(),
+        { type: "text", text: "后置" },
+      ]),
+      message("assistant", [
+        { type: "text", text: "先看代码", metadata: { tag: "a" } },
+      ]),
+    ];
+    const strippedMessages: MessageLike[] = [
+      message("user", [
+        { type: "text", text: "前置" },
+        { type: "text", text: "后置" },
+      ]),
+      message("assistant", [
+        { type: "text", text: "先看代码", metadata: { tag: "a" } },
+      ]),
+    ];
+
+    const cases: Array<{
+      readonly title: string;
+      readonly messages: MessageLike[];
+      readonly messageIndex: number;
+      readonly partIndex: number;
+      readonly reason: string;
+    }> = [
+      {
+        title: "part text 改变（reminder 被跳过后的索引）",
+        messages: [
+          message("user", [
+            { type: "text", text: "前置" },
+            { type: "text", text: "后置被改写" },
+          ]),
+          strippedMessages[1]!,
+        ],
+        messageIndex: 0,
+        partIndex: 1,
+        reason: "part-text",
+      },
+      {
+        title: "part metadata 改变",
+        messages: [
+          strippedMessages[0]!,
+          message("assistant", [
+            { type: "text", text: "先看代码", metadata: { tag: "b" } },
+          ]),
+        ],
+        messageIndex: 1,
+        partIndex: 0,
+        reason: "part-metadata",
+      },
+      {
+        title: "part cache 改变",
+        messages: [
+          strippedMessages[0]!,
+          message("assistant", [
+            { type: "text", text: "先看代码", metadata: { tag: "a" }, cache: { type: "persistent" } },
+          ]),
+        ],
+        messageIndex: 1,
+        partIndex: 0,
+        reason: "part-cache",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const harness = createHarness();
+      await harness.guard.handle(makeEvent([core], donorMessages), "context");
+      expect(harness.state.get("ses_test")?.phaseDonor).toBeDefined();
+      const before = stableStringify(testCase.messages);
+      const compaction = makeEvent([core], testCase.messages);
+      await harness.guard.handle(compaction, "compaction");
+      expect(stableStringify(compaction.messages)).toBe(before);
+      expectMismatch(phaseSkip(harness), {
+        messageIndex: testCase.messageIndex,
+        partIndex: testCase.partIndex,
+        reason: testCase.reason,
+      });
+      expect(phaseFix(harness)).toBeUndefined();
+    }
+  });
+
+  test("公共前缀完全一致并追加 suffix 时正常恢复，不写 history-mismatch", async () => {
+    const harness = createHarness();
+    const { core } = caseParts();
+    const { messages: donorMessages } = contextHistory();
+    await harness.guard.handle(makeEvent([core], donorMessages), "context");
+
+    const compaction = makeEvent([core], [...strippedHistory(), assistantText("新的后缀")]);
+    await harness.guard.handle(compaction, "compaction");
+
+    expect(phaseFix(harness)).toBeDefined();
+    expect(phaseSkip(harness)).toBeUndefined();
+    expect(phaseEvents(harness, "fix-skipped").some((event) => event.rule === PHASE_RULE)).toBe(false);
+  });
+
+  test("前缀出现无法编码的值时定位为 unsupported-value，截断时定位为 truncated", async () => {
+    const { core } = caseParts();
+    const { messages: donorMessages } = contextHistory();
+
+    const unsupportedHarness = createHarness();
+    await unsupportedHarness.guard.handle(makeEvent([core], donorMessages), "context");
+    const unsupported = makeEvent([core], [
+      strippedHost("请实现功能"),
+      message("assistant", [
+        { type: "text", text: "先看代码", native: { test: { callback: () => "x" } } },
+      ]),
+      userText("继续"),
+    ]);
+    await unsupportedHarness.guard.handle(unsupported, "compaction");
+    expectMismatch(phaseSkip(unsupportedHarness), {
+      messageIndex: 1,
+      partIndex: 0,
+      reason: "unsupported-value",
+    });
+    expect(phaseFix(unsupportedHarness)).toBeUndefined();
+
+    const truncatedHarness = createHarness();
+    await truncatedHarness.guard.handle(makeEvent([core], donorMessages), "context");
+    await truncatedHarness.guard.handle(
+      makeEvent([core], [strippedHost("请实现功能")]),
+      "compaction",
+    );
+    expectMismatch(phaseSkip(truncatedHarness), {
+      messageIndex: 1,
+      partIndex: null,
+      reason: "truncated",
+    });
+    expect(phaseFix(truncatedHarness)).toBeUndefined();
+  });
+});
+
 describe("reminder part 识别与固定提示", () => {
   test("固定提示文本与要求完全一致", () => {
     expect(PHASE_HINT_TEXT).toBe(
