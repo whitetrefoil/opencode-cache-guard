@@ -80,14 +80,14 @@ bun run build
 
 ### phase 逻辑（保留既有约束）
 
-- **独立于通用快照**：donor 只从 `context` 建立；恢复判定要求「donor 去掉 reminder part 后逐消息、逐 part 精确等于当前公共前缀」，允许末尾追加任意新消息（不限制 suffix 角色/类型）。
+- **独立于通用快照**：donor 只从 `context` 建立；完整恢复判定要求「donor 去掉 reminder part 后逐消息、逐 part 精确等于当前公共前缀」，允许末尾追加任意新消息（不限制 suffix 角色/类型）。完整匹配失败时只做窄回退：`match.commonMessageCount > donor.messageIndex`（宿主消息及其之前历史精确匹配，计数含 ephemeral 窄例外的容忍结果）时允许继续既有宿主形状校验并恢复，宿主之后的历史可截断或变化；宿主本身或其之前历史不一致时仍为 `history-mismatch`。不得放宽 `scan.invalid`、已有 reminder 等既有安全检查；该回退只作用于 `planPhaseCompaction`，`diagnosePhase`/`matchPhasePrefixSnapshots` 的完整匹配口径（`matched`）不变。
 - **每次 `context` 最早同步阶段先清空旧 donor**，仅成功确认新合法唯一 donor 后才赋值；`absent`/`ambiguous`/形状异常/无法精确编码值一律保持失效，后续抛错或交错不得留下旧 donor。`compaction`/`generate` 不建立、更新或清空 donor。
 - **识别严格**：`type === "text"`、`synthetic === true`、`metadata["oh-my-opencode-slim.phaseReminder"] === true`；宿主必须是 user、content 为 part 数组且至少有一个非 reminder part。
 - **指纹**：在 role 与逐 part 内容外精确包含稳定消息 ID、消息级 `native` 与 `providerMetadata`；不得影响通用 `violation`/mem 哈希。字段与出站重建只使用自有可枚举数据属性，保留原消息原型并用 `Object.defineProperty` 复制键（含 `__proto__`），禁止 `{}` + 赋值触发继承 setter；getter、空洞、稀疏数组、额外数组属性等保守跳过。Date/Map/Set/函数/symbol/循环引用及 ArrayBuffer/SharedArrayBuffer/TypedArray/DataView 等二进制媒体统一不支持、禁止退化为 `{}` 或 base64 编码；共享 `hash.ts` 语义保持不变。
 - **恢复单属性提交**：基于判定阶段同一稳定快照本地构造完整下一 `messages` 数组，最后由 guard 对 `event.messages` 单次赋值，禁止重新读取 `event.messages` 判定。赋值失败记 `fix-skipped(history-mismatch, firstMismatchReason: "commit-failed")`，评估按实际已提交组合选预构造快照（mem 已提交用未恢复候选，未提交用两者皆未提交的候选）；phase 失败不得回滚已成功的 mem，反之亦然，禁止宣称跨属性整体原子。`MessageLike.content` 保持 readonly；只替换原宿主消息 + 末尾追加固定独立 user 提示 `{ role: "user", content: [{ type: "text", text }] }`，不附加额外 metadata、不并入既有消息。
 - **出站隔离**：恢复的 reminder 与提示不得进入已提交的 `lastContext` 快照、`lastContextWithMemory` 或 `phaseDonor`；`compaction` 的恢复候选快照只用于当次残余评估，不落主链。
-- **ephemeral 窄例外**：仅整份 donor 均为 part 数组形态、仅 donor 记录精确位置在 compaction 对应位置保持同一 `{ type: "ephemeral" }` 或完全无 cache 时容忍；strip 后索引单独计算（marker 与 reminder 同宿主且在其后才减一；marker 在 reminder 自身不建对应位置）；其他 cache 位置/类型、其他字段变化仍 `history-mismatch`。禁止全局忽略 cache，禁止为既有消息补写 cache hint；恢复 part 按 donor 深拷贝原样插回。
-- **`generate` 只读诊断**：phase 部分不得修改 event（mem 出站修复除外）；仅当存在主链前驱且状态变化时写 `phase-diagnostic`（`no-donor`/`reminder-present`/`reminder-missing-with-matching-prefix`/`history-mismatch`），只记计数/索引，不记正文；状态经 `lastPhaseDiagnostic` 去重。
+- **ephemeral 窄例外**：仅整份 donor 均为 part 数组形态、仅 donor 记录精确位置在 compaction 对应位置保持同一 `{ type: "ephemeral" }` 或完全无 cache 时容忍；strip 后索引单独计算（marker 与 reminder 同宿主且在其后才减一；marker 在 reminder 自身不建对应位置）；其他 cache 位置/类型、其他字段变化在宿主本身或其之前历史仍 `history-mismatch`（该容忍结果计入 `commonMessageCount`，参与窄回退阈值判定）。禁止全局忽略 cache，禁止为既有消息补写 cache hint；恢复 part 按 donor 深拷贝原样插回。
+- **`generate` 只读诊断**：phase 部分不得修改 event（mem 出站修复除外）；仅当存在主链前驱且状态变化时写 `phase-diagnostic`（`no-donor`/`reminder-present`/`reminder-missing-with-matching-prefix`/`history-mismatch`），只记计数/索引，不记正文；状态经 `lastPhaseDiagnostic` 去重。该诊断仍按完整匹配口径判定，不采用 compaction 窄回退。
 
 ### 公开事件、usage 与运行时未知
 

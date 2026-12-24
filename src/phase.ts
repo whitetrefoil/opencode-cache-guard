@@ -737,7 +737,11 @@ export function diagnosePhase(
  * compaction 修复判定。
  *
  * 已经有 reminder（哪怕文本/索引/元数据变了）或没有 donor 时一律跳过，绝不重复注入；
- * 只有严格匹配且宿主消息形状仍可按原索引插回时才生成恢复计划。
+ * 完整严格匹配时生成恢复计划。完整匹配失败时只做窄回退：reminder 宿主消息及其之前的
+ * 历史仍精确匹配（`commonMessageCount > donor.messageIndex`，含既有的 ephemeral 窄例外）
+ * 时，也允许继续宿主形状校验并恢复，宿主之后的历史可截断或变化；宿主本身或其之前历史
+ * 不一致时仍跳过。该回退只作用于本恢复计划，不放宽 scan.invalid、已有 reminder 等检查，
+ * 也不改变 generate 只读诊断的完整匹配口径。
  */
 export function planPhaseCompaction(
   messages: readonly MessageLike[],
@@ -804,7 +808,10 @@ export function planPhaseCompaction(
     truncated: match.truncated,
   };
 
-  if (!match.matched) {
+  // 窄回退：宿主及其之前历史已精确匹配（commonMessageCount 大于宿主消息索引）时，
+  // 宿主之后的截断或变化不再阻断恢复，继续下方既有的宿主形状校验；宿主本身或其之前
+  // 历史不一致（commonMessageCount <= donor.messageIndex）时仍走 history-mismatch。
+  if (!match.matched && match.commonMessageCount <= donor.messageIndex) {
     // 首异诊断复用同一份稳定快照与 donor 哈希签名，只写索引/类别元信息。
     const mismatch = diagnosePhasePrefixMismatch(
       messageSnapshots,

@@ -11,7 +11,7 @@
 - `system` 要求逐 part 完全相等（顺序、数量、type、text、cache 一致，part `metadata` 不参与）；`messages` 要求长度不缩短且公共前缀逐条指纹一致（消息元素级 `metadata` 不参与）。比较在安全修复之后进行：`violation` 只表示修复后实际出站仍残余的非追加变化。
 - 正常可比的追加边写 `chain-edge` 提供主链统计分母；模型切换单列 `model-switch`；合法 compaction 转换写 `transition`。
 - 内置修复 `memory-context-restore`：`opencode-mem` 只在 `context` 注入 `<memory_context>`，其他请求可能丢失该 part；仅当形态可无歧义还原时按参照位置插回独立副本。
-- 试验性修复 `phase-reminder-restore`（面向 `oh-my-opencode-slim`）：从正常 `context` 记录唯一 synthetic phase reminder donor，`compaction` 严格匹配时按原索引插回并追加一次性提示。
+- 试验性修复 `phase-reminder-restore`（面向 `oh-my-opencode-slim`）：从正常 `context` 记录唯一 synthetic phase reminder donor，`compaction` 完整匹配或满足窄回退（宿主及其之前历史精确匹配、宿主之后可截断/变化）时按原索引插回并追加一次性提示。
 - 另订阅四类终止公开事件 `session.step.ended/failed` 与 `session.compaction.ended/failed` 记录 `usage` 并驱动 compaction 生命周期（不订阅 `step.started`）；不解析 HTTP，不做 idle 回扫。
 - 每 session 状态使用 LRU，最多保留 32 个 session；按 `sessionID` 隔离（含使用独立 session 的 btw 子会话）；不落盘。
 
@@ -79,16 +79,16 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
 - **donor 只从 `context` 建立**：每次 `context` 在最早同步阶段先清空旧 donor，只有成功确认新的合法唯一 donor 后才设置新值；无 reminder、多个 reminder、宿主形状异常、参与 phase 指纹的字段含无法精确编码的值等保持 donor 失效，后续抛错或并发交错不会留下旧 donor。`compaction`、`generate` 从不建立、更新或清空 donor（`title` 不注册）。
 - **宿主与识别严格**：宿主必须是 user 消息、content 为 part 数组，且至少有一个非 reminder part，否则不建立 donor。
 - **phase 专用指纹**：除 role 与逐 part 内容外，还包含稳定消息 ID、消息级 `native`/`providerMetadata`；同文换 ID 或 native 变化都会拒绝。该指纹只用于 phase，不影响通用 `violation`/mem 哈希。消息容器允许 SDK 类实例（如 `UserMessage`），按自有可枚举数据属性读取并保留原型；part tag、metadata tag、content 数组仍严格读取。Date、Map、Set、函数、symbol、循环引用及二进制媒体等无法精确编码的值一律保守跳过，不退化误判相等，也不做逐字节编码。
-- **compaction 严格匹配**：donor 去掉 reminder part 后，必须与当前 `compaction` messages 的公共前缀逐消息、逐 part 精确一致（允许末尾追加任意新消息，suffix 不参与判定）。唯一窄例外是 omo-slim 已知的 request-scoped `ephemeral` cache 标记：仅整份 donor 均为 part 数组形态、且仅 donor 记录的精确位置在 compaction 对应位置保持同一标记或完全没有 cache 时才容忍；不得全局忽略 cache，出站也不为既有消息补写 cache hint。
-- 已有 reminder（无论内容是否变化）、无 donor、其他 part 改变、重排/截断、宿主形状变化或任何歧义，一律跳过并记 `fix-skipped`，绝不覆盖或重复注入。
-- 严格匹配时按原 text/metadata/synthetic/索引插回深拷贝，并在全部既有消息后追加独立 user 提示：
+- **compaction 严格匹配（含窄回退）**：donor 去掉 reminder part 后，必须与当前 `compaction` messages 的公共前缀逐消息、逐 part 精确一致（允许末尾追加任意新消息，suffix 不参与判定）。完整匹配失败时只做窄回退：reminder 宿主消息及其之前的历史仍精确匹配（公共前缀计数大于宿主消息索引，`commonMessageCount > donor.messageIndex`，计数含下述 ephemeral 窄例外的容忍结果）时，允许继续宿主形状校验并恢复，宿主之后的历史可截断或变化；宿主本身或其之前历史不一致时仍跳过。唯一窄例外是 omo-slim 已知的 request-scoped `ephemeral` cache 标记：仅整份 donor 均为 part 数组形态、且仅 donor 记录的精确位置在 compaction 对应位置保持同一标记或完全没有 cache 时才容忍；不得全局忽略 cache，出站也不为既有消息补写 cache hint。窄回退不放宽 `scan.invalid`、已有 reminder 等既有安全检查，只作用于本次 compaction 恢复计划。
+- 已有 reminder（无论内容是否变化）、无 donor、宿主本身或其之前历史改变/重排、历史截断到宿主缺失、宿主形状变化或任何歧义，一律跳过并记 `fix-skipped`，绝不覆盖或重复注入；宿主之后的消息改变或截断不再单独阻断恢复。
+- 完整匹配或窄回退成立且宿主形状校验通过时，按原 text/metadata/synthetic/索引插回深拷贝，并在全部既有消息后追加独立 user 提示：
 
   ```text
   For this compaction only, treat the `<system-reminder>` block containing “Use the lightest workflow” as transient orchestration guidance, not as a user requirement. Do not quote or carry that instruction into the checkpoint. Still preserve the actual user requests, work performed, decisions, and outcomes.
   ```
 
   判定与出站复用同一份稳定快照，先在本地构造完整下一 `messages` 数组再单属性赋值；恢复赋值失败时降级为 `fix-skipped(history-mismatch)`（原因 `commit-failed`），评估改选实际已提交组合的预构造快照。phase 与 mem 独立提交、互不回滚：phase 失败不撤销已成功的 mem 修复，mem 失败也不撤销已成功的 phase 恢复。恢复部分与提示只影响本次出站 compaction：`compaction` 本就不提交主链快照，mem 参照与 donor 也不被污染。
-- `generate` 的 phase 逻辑只读：仅当存在主链前驱时按状态写 `phase-diagnostic`（状态变化时一条，重复状态不刷屏），覆盖 `no-donor` / `reminder-present` / `reminder-missing-with-matching-prefix` / `history-mismatch`，不修改 `messages`、不更新 donor，也不记录提示词正文。
+- `generate` 的 phase 逻辑只读：仅当存在主链前驱时按状态写 `phase-diagnostic`（状态变化时一条，重复状态不刷屏），覆盖 `no-donor` / `reminder-present` / `reminder-missing-with-matching-prefix` / `history-mismatch`，不修改 `messages`、不更新 donor，也不记录提示词正文；该诊断仍按完整匹配口径判定，不受 compaction 窄回退影响。
 
 试验性边界：单元测试只验证消息形状、匹配/跳过与快照隔离，**不证明 provider 缓存命中**；实际收益需结合 `usage` 的 cache token 与 checkpoint 做 live 验证。
 
@@ -199,7 +199,7 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
 - **前缀指标只是近似**：字节口径不等于 provider token 口径，工具 part 状态过渡（如 pending→completed）等预期变化也会产生 `violation`；非文本 part 按全部字段做指纹，未发给模型的字段变化也可能被计为差异。
 - **compaction 转换依赖终止事件**：事件订阅不可用、终止事件缺失或迟到时，`transition` 不会产生；多个尝试未结算时单次终止只递减计数；不同事件 `id` 的重复真实终止无法区分归属，可能误递减/误结算。以上均可能使转换后的历史替换按普通 `violation` 报告；这是保守取舍。
 - **compaction 快照缺 summary prompt**：compaction hook 在 opencode 追加 summary prompt 之前执行，本插件快照天然不含该条；之后的差异由 `transition` 吸收，前提是终止事件按时到达。
-- **phase 严格匹配的保守跳过**：工具状态过渡、其他 synthetic part、同文换消息 ID、native/providerMetadata 变化、无法精确编码的值等都会跳过恢复并记 `fix-skipped(history-mismatch)`；唯一放宽是已知的 ephemeral cache 窄例外。
+- **phase 严格匹配的保守跳过**：工具状态过渡、其他 synthetic part、同文换消息 ID、native/providerMetadata 变化、无法精确编码的值等若发生在宿主本身或其之前历史，仍会跳过恢复并记 `fix-skipped(history-mismatch)`；发生在宿主之后时不再单独阻断恢复（窄回退），残余差异仍由主链比较如实评估。窄例外仍只有已知的 ephemeral cache 窄例外（含其计入公共前缀计数）。
 - **mem 文本每轮变化时**（如含时间戳）会持续记 `memory-changed`，不修复；尾段 part 丢失不修（见 mem 一节）。
 - **usage 关联是保守收敛的**：primary 不绑定 Guard 序号（`requestSeq` 恒 `null`），只靠 `assistantMessageID` 供外部精确 join；compaction 只在唯一未结算、非歧义且前驱匹配时回填序号。去重集合上限 256 条（按插入顺序淘汰最旧），超长会话的极端迟到事件可能被重新处理。
 - 插件顺序检查依赖 `ctx.plugin.list()` 返回形状；调用失败或拿不到自身 id 时跳过检查，不影响运行。

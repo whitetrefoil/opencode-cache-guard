@@ -180,6 +180,141 @@ describe("phase reminder 恢复", () => {
     expect(harness.state.get("ses_test")?.phaseDonor?.partIndex).toBe(1);
   });
 
+  test("宿主在首条且其后历史截断或变化时仍按原索引恢复", async () => {
+    const { core } = caseParts();
+    const { messages: donorMessages } = contextHistory();
+
+    const cases: Array<{ readonly title: string; readonly messages: MessageLike[] }> = [
+      {
+        title: "donor 后续历史全部截断，只剩宿主",
+        messages: [strippedHost("请实现功能")],
+      },
+      {
+        title: "宿主之后的 assistant 消息改变",
+        messages: [strippedHost("请实现功能"), assistantText("不同的回复"), userText("继续")],
+      },
+      {
+        title: "宿主之后既改变又截断",
+        messages: [strippedHost("请实现功能"), assistantText("不同的回复")],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const harness = createHarness();
+      await harness.guard.handle(makeEvent([core], donorMessages), "context");
+      expect(harness.state.get("ses_test")?.phaseDonor?.messageIndex).toBe(0);
+
+      const compaction = makeEvent([core], testCase.messages);
+      await harness.guard.handle(compaction, "compaction");
+
+      // reminder 按原索引插回宿主，宿主之后的消息保持本次出站原样，最后只追加固定提示。
+      const parts = compaction.messages[0]!.content as unknown[];
+      expect(parts).toHaveLength(2);
+      expect(parts[0]).toEqual({ type: "text", text: "请实现功能" });
+      expect(parts[1]).toEqual(reminderPart());
+      expect(compaction.messages.slice(1, -1)).toEqual(testCase.messages.slice(1));
+      expect(compaction.messages).toHaveLength(testCase.messages.length + 1);
+      expect(compaction.messages.at(-1)?.content).toEqual([{ type: "text", text: PHASE_HINT_TEXT }]);
+
+      const fix = phaseFix(harness);
+      expect(fix).toBeDefined();
+      expect(fix?.kind).toBe("compaction");
+      expect(fix?.index).toBe(0);
+      expect(fix?.partIndex).toBe(1);
+      expect(fix?.messageCount).toBe(testCase.messages.length);
+      expect(fix?.hintAppended).toBe(true);
+      expect(phaseSkip(harness)).toBeUndefined();
+
+      // compaction 不覆盖主链基线，也不更新 donor：恢复只影响本次出站。
+      expect(harness.state.get("ses_test")?.lastContext?.messages).toHaveLength(donorMessages.length);
+      expect(harness.state.get("ses_test")?.phaseDonor?.messageCount).toBe(donorMessages.length);
+    }
+  });
+
+  test("宿主不在首条时：宿主前历史或宿主本身不一致仍跳过，仅宿主之后变化才恢复", async () => {
+    const { core } = caseParts();
+    // donor 共 4 条消息，reminder 宿主在索引 2。
+    const donorMessages: MessageLike[] = [
+      userText("首条"),
+      assistantText("回复"),
+      hostUserText("目标", reminderPart()),
+      userText("后续"),
+    ];
+
+    const skipCases: Array<{
+      readonly title: string;
+      readonly messages: MessageLike[];
+      readonly commonMessageCount: number;
+      readonly truncated: boolean;
+    }> = [
+      {
+        title: "宿主之前的首条消息改变",
+        messages: [userText("首条被改写"), assistantText("回复"), strippedHost("目标"), userText("后续")],
+        commonMessageCount: 0,
+        truncated: false,
+      },
+      {
+        title: "宿主本身改变",
+        messages: [userText("首条"), assistantText("回复"), strippedHost("目标被改写"), userText("后续")],
+        commonMessageCount: 2,
+        truncated: false,
+      },
+      {
+        title: "历史在宿主之前就截断（宿主缺失）",
+        messages: [userText("首条"), assistantText("回复")],
+        commonMessageCount: 2,
+        truncated: true,
+      },
+    ];
+
+    for (const testCase of skipCases) {
+      const harness = createHarness();
+      await harness.guard.handle(makeEvent([core], donorMessages), "context");
+      expect(harness.state.get("ses_test")?.phaseDonor?.messageIndex).toBe(2);
+
+      const compaction = makeEvent([core], testCase.messages);
+      const before = stableStringify(compaction.messages);
+      await harness.guard.handle(compaction, "compaction");
+
+      expect(stableStringify(compaction.messages)).toBe(before);
+      const skipped = phaseSkip(harness);
+      expect(skipped?.reason).toBe("history-mismatch");
+      expect(skipped?.commonMessageCount).toBe(testCase.commonMessageCount);
+      expect(skipped?.truncated).toBe(testCase.truncated);
+      expect(phaseFix(harness)).toBeUndefined();
+    }
+
+    const harness = createHarness();
+    await harness.guard.handle(makeEvent([core], donorMessages), "context");
+    const compactionMessages: MessageLike[] = [
+      userText("首条"),
+      assistantText("回复"),
+      strippedHost("目标"),
+      userText("后续被改写"),
+    ];
+    const compaction = makeEvent([core], compactionMessages);
+    await harness.guard.handle(compaction, "compaction");
+
+    // commonMessageCount 为 3，大于宿主索引 2：仅宿主之后的变化不阻断恢复。
+    const parts = compaction.messages[2]!.content as unknown[];
+    expect(parts).toHaveLength(2);
+    expect(parts[0]).toEqual({ type: "text", text: "目标" });
+    expect(parts[1]).toEqual(reminderPart());
+    expect(compaction.messages.slice(0, 2)).toEqual(compactionMessages.slice(0, 2));
+    expect(compaction.messages[3]).toEqual(userText("后续被改写"));
+    expect(compaction.messages).toHaveLength(compactionMessages.length + 1);
+    expect(containsHint(compaction.messages)).toBe(true);
+
+    const fix = phaseFix(harness);
+    expect(fix).toBeDefined();
+    expect(fix?.index).toBe(2);
+    expect(fix?.partIndex).toBe(1);
+    expect(fix?.messageCount).toBe(4);
+    expect(phaseSkip(harness)).toBeUndefined();
+    expect(harness.state.get("ses_test")?.lastContext?.messages).toHaveLength(donorMessages.length);
+    expect(harness.state.get("ses_test")?.phaseDonor?.messageCount).toBe(donorMessages.length);
+  });
+
   test("compaction 已含 reminder 时不重复注入、不追加提示", async () => {
     const harness = createHarness();
     const { core } = caseParts();
@@ -371,7 +506,7 @@ describe("omo-slim request-scoped ephemeral cache 窄例外", () => {
     expect(containsHint(compaction.messages)).toBe(true);
   });
 
-  test("其他 cache 类型、其他位置的 ephemeral 或正文变化仍判定不匹配", async () => {
+  test("宿主之后消息的 cache 类型或位置变化不再阻断恢复（窄回退）", async () => {
     const harness = createHarness();
     const { core } = caseParts();
     await harness.guard.handle(makeEvent([core], realShapeContext()), "context");
@@ -410,29 +545,41 @@ describe("omo-slim request-scoped ephemeral cache 窄例外", () => {
 
     for (const testCase of cases) {
       const compaction = makeEvent([core], testCase.messages);
-      const before = stableStringify(compaction.messages);
       await harness.guard.handle(compaction, "compaction");
 
-      expect(stableStringify(compaction.messages)).toBe(before);
-      expect(phaseSkip(harness)?.reason).toBe("history-mismatch");
-      expect(phaseFix(harness)).toBeUndefined();
+      // 这些不匹配都发生在宿主（索引 0）之后：按窄回退恢复 reminder 并追加提示，
+      // 宿主之后的消息保持本次出站原样（不改写 cache、不补提示到既有消息）。
+      expect(phaseFix(harness)).toBeDefined();
+      expect(phaseSkip(harness)).toBeUndefined();
+      expect(compaction.messages).toHaveLength(testCase.messages.length + 1);
+      expect(compaction.messages[0]).toEqual(hostUserText("请实现功能", reminderPart()));
+      expect(stableStringify(compaction.messages.slice(1, -1))).toBe(
+        stableStringify(testCase.messages.slice(1)),
+      );
+      expect(containsHint(compaction.messages)).toBe(true);
     }
   });
 
   test("donor 记录的是非 ephemeral cache 时不做有/无豁免", async () => {
     const harness = createHarness();
     const { core } = caseParts();
-    const contextMessages = [
-      hostUserText("请实现功能", reminderPart()),
-      assistantPartText("先看代码"),
-      message("user", [{ type: "text", text: "继续", cache: { type: "persistent" } }]),
-    ];
+    // persistent 标记落在宿主自身尾段：它不是已知的 ephemeral 窄例外，
+    // compaction 缺失该标记时宿主本身不一致，仍须跳过。
+    const contextMessages = [sameHostContext({ type: "persistent" })];
     await harness.guard.handle(makeEvent([core], contextMessages), "context");
     expect(harness.state.get("ses_test")?.phaseDonor?.ephemeralCache).toBeUndefined();
 
-    const compaction = makeEvent([core], realShapeCompaction());
+    const compactionMessages = [
+      message("user", [
+        { type: "text", text: "正文" },
+        { type: "text", text: "尾段" },
+      ]),
+    ];
+    const compaction = makeEvent([core], compactionMessages);
+    const before = stableStringify(compaction.messages);
     await harness.guard.handle(compaction, "compaction");
 
+    expect(stableStringify(compaction.messages)).toBe(before);
     expect(phaseSkip(harness)?.reason).toBe("history-mismatch");
     expect(phaseFix(harness)).toBeUndefined();
   });
@@ -539,7 +686,7 @@ describe("phase donor 建立与安全跳过", () => {
     expect(phaseFix(harness)).toBeUndefined();
   });
 
-  test("其他 part 改变、重排或截断时跳过恢复", async () => {
+  test("宿主本身改变、丢失或消息重排时跳过恢复", async () => {
     const harness = createHarness();
     const { core } = caseParts();
     const { messages: donorMessages } = contextHistory();
@@ -557,19 +704,9 @@ describe("phase donor 建立与安全跳过", () => {
         truncated: false,
       },
       {
-        title: "公共前缀中的 assistant 消息改变",
-        messages: [strippedHost("请实现功能"), assistantText("不同的回复"), userText("继续")],
-        truncated: false,
-      },
-      {
         title: "消息顺序重排",
         messages: [assistantText("先看代码"), strippedHost("请实现功能"), userText("继续")],
         truncated: false,
-      },
-      {
-        title: "历史截断",
-        messages: [strippedHost("请实现功能")],
-        truncated: true,
       },
     ];
 
@@ -948,7 +1085,7 @@ describe("phase 专用严格指纹", () => {
     );
     expect(dateHarness.state.get("ses_test")?.phaseDonor).toBeUndefined();
 
-    // donor 合法，但 compaction 对应位置出现函数：必须保守跳过，而不是当作相等。
+    // donor 合法，但 compaction 宿主本身出现函数：必须保守跳过，而不是当作相等。
     const functionHarness = createHarness();
     await functionHarness.guard.handle(
       makeEvent([core], [hostUserText("请实现功能", reminderPart()), assistantText("先看代码"), userText("继续")]),
@@ -957,10 +1094,10 @@ describe("phase 专用严格指纹", () => {
     expect(functionHarness.state.get("ses_test")?.phaseDonor).toBeDefined();
 
     const compaction = makeEvent([core], [
-      strippedHost("请实现功能"),
-      message("assistant", [
-        { type: "text", text: "先看代码", native: { test: { callback: () => "x" } } },
+      message("user", [
+        { type: "text", text: "请实现功能", native: { test: { callback: () => "x" } } },
       ]),
+      assistantText("先看代码"),
       userText("继续"),
     ]);
     const before = stableStringify(compaction.messages);
@@ -1063,10 +1200,13 @@ describe("phase 专用严格指纹", () => {
       await harness.guard.handle(makeEvent([core], donorContext), "context");
       expect(harness.state.get("ses_test")?.phaseDonor).toBeDefined();
 
+      // 二进制媒体等特殊对象放在宿主本身：宿主不一致必须保守跳过。
       const compaction = makeEvent([core], [
-        strippedHost("请实现功能"),
+        message("user", [
+          { type: "text", text: "请实现功能", native: { test: { value } } },
+        ]),
         message("assistant", [
-          { type: "text", text: "先看代码", native: { test: { value } } },
+          { type: "text", text: "先看代码", native: { test: { value: "ok" } } },
         ]),
         userText("继续"),
       ]);
@@ -1486,17 +1626,22 @@ describe("phase 消息容器与出站快照", () => {
 
   test("混合 content 形状不建立 ephemeral 例外；无 cache 时精确匹配仍可恢复", async () => {
     const { core } = caseParts();
+    // ephemeral 标记放在宿主自身尾段：整份 donor 只要有一条消息不是 part 数组
+    // 就不建立例外，compaction 缺失该标记时宿主本身不一致，必须跳过。
     const mixedContext = (cached: boolean): MessageLike[] => [
-      hostUserText("请实现功能", reminderPart()),
-      message("assistant", "字符串内容"),
       message("user", [
-        { type: "text", text: "继续", ...(cached ? { cache: { type: "ephemeral" } } : {}) },
+        { type: "text", text: "请实现功能" },
+        reminderPart(),
+        { type: "text", text: "尾段", ...(cached ? { cache: { type: "ephemeral" } } : {}) },
       ]),
+      message("assistant", "字符串内容"),
     ];
     const mixedCompaction = (): MessageLike[] => [
-      strippedHost("请实现功能"),
+      message("user", [
+        { type: "text", text: "请实现功能" },
+        { type: "text", text: "尾段" },
+      ]),
       message("assistant", "字符串内容"),
-      message("user", [{ type: "text", text: "继续" }]),
     ];
 
     const cachedHarness = createHarness();
@@ -1541,23 +1686,32 @@ describe("phase history-mismatch 首异诊断", () => {
 
   test("消息级字段不匹配时定位到消息索引与字段类别", async () => {
     const { core } = caseParts();
+    // 被测消息都位于宿主（索引 2）之前：宿主之前历史不一致仍须跳过并给出首异诊断。
     const donorMessages: MessageLike[] = [
       {
-        ...hostUserText("请实现功能", reminderPart()),
-        id: "msg_user_1",
+        ...userText("首条"),
+        id: "msg_user_0",
         native: { test: { trace: "a" } },
       },
       { ...assistantText("先看代码"), id: "msg_assistant_1" },
-      { ...userText("继续"), id: "msg_user_2" },
+      {
+        ...hostUserText("请实现功能", reminderPart()),
+        id: "msg_user_2",
+        native: { test: { trace: "a" } },
+      },
     ];
     const baseCompaction: MessageLike[] = [
       {
-        ...strippedHost("请实现功能"),
-        id: "msg_user_1",
+        ...userText("首条"),
+        id: "msg_user_0",
         native: { test: { trace: "a" } },
       },
       { ...assistantText("先看代码"), id: "msg_assistant_1" },
-      { ...userText("继续"), id: "msg_user_2" },
+      {
+        ...strippedHost("请实现功能"),
+        id: "msg_user_2",
+        native: { test: { trace: "a" } },
+      },
     ];
 
     const cases: Array<{
@@ -1620,23 +1774,25 @@ describe("phase history-mismatch 首异诊断", () => {
 
   test("part 级字段不匹配时定位到 strip 后 part 索引与类别", async () => {
     const { core } = caseParts();
+    // 宿主在索引 1：被测的 assistant 消息位于宿主之前，其 part 变化仍须跳过并诊断；
+    // 宿主自身的 part text 变化同样在宿主处跳过。
     const donorMessages: MessageLike[] = [
+      message("assistant", [
+        { type: "text", text: "先看代码", metadata: { tag: "a" } },
+      ]),
       message("user", [
         { type: "text", text: "前置" },
         reminderPart(),
         { type: "text", text: "后置" },
       ]),
+    ];
+    const strippedMessages: MessageLike[] = [
       message("assistant", [
         { type: "text", text: "先看代码", metadata: { tag: "a" } },
       ]),
-    ];
-    const strippedMessages: MessageLike[] = [
       message("user", [
         { type: "text", text: "前置" },
         { type: "text", text: "后置" },
-      ]),
-      message("assistant", [
-        { type: "text", text: "先看代码", metadata: { tag: "a" } },
       ]),
     ];
 
@@ -1650,37 +1806,37 @@ describe("phase history-mismatch 首异诊断", () => {
       {
         title: "part text 改变（reminder 被跳过后的索引）",
         messages: [
+          strippedMessages[0]!,
           message("user", [
             { type: "text", text: "前置" },
             { type: "text", text: "后置被改写" },
           ]),
-          strippedMessages[1]!,
         ],
-        messageIndex: 0,
+        messageIndex: 1,
         partIndex: 1,
         reason: "part-text",
       },
       {
         title: "part metadata 改变",
         messages: [
-          strippedMessages[0]!,
           message("assistant", [
             { type: "text", text: "先看代码", metadata: { tag: "b" } },
           ]),
+          strippedMessages[1]!,
         ],
-        messageIndex: 1,
+        messageIndex: 0,
         partIndex: 0,
         reason: "part-metadata",
       },
       {
         title: "part cache 改变",
         messages: [
-          strippedMessages[0]!,
           message("assistant", [
             { type: "text", text: "先看代码", metadata: { tag: "a" }, cache: { type: "persistent" } },
           ]),
+          strippedMessages[1]!,
         ],
-        messageIndex: 1,
+        messageIndex: 0,
         partIndex: 0,
         reason: "part-cache",
       },
@@ -1719,20 +1875,26 @@ describe("phase history-mismatch 首异诊断", () => {
 
   test("前缀出现无法编码的值时定位为 unsupported-value，截断时定位为 truncated", async () => {
     const { core } = caseParts();
-    const { messages: donorMessages } = contextHistory();
+    // 宿主在索引 1：无法编码的值出现在宿主之前、截断发生在宿主缺失时，
+    // 才走 history-mismatch 首异诊断；宿主之后的同类变化由窄回退恢复覆盖。
+    const donorMessages: MessageLike[] = [
+      assistantText("先看代码"),
+      hostUserText("请实现功能", reminderPart()),
+      userText("继续"),
+    ];
 
     const unsupportedHarness = createHarness();
     await unsupportedHarness.guard.handle(makeEvent([core], donorMessages), "context");
     const unsupported = makeEvent([core], [
-      strippedHost("请实现功能"),
       message("assistant", [
         { type: "text", text: "先看代码", native: { test: { callback: () => "x" } } },
       ]),
+      strippedHost("请实现功能"),
       userText("继续"),
     ]);
     await unsupportedHarness.guard.handle(unsupported, "compaction");
     expectMismatch(phaseSkip(unsupportedHarness), {
-      messageIndex: 1,
+      messageIndex: 0,
       partIndex: 0,
       reason: "unsupported-value",
     });
@@ -1741,7 +1903,7 @@ describe("phase history-mismatch 首异诊断", () => {
     const truncatedHarness = createHarness();
     await truncatedHarness.guard.handle(makeEvent([core], donorMessages), "context");
     await truncatedHarness.guard.handle(
-      makeEvent([core], [strippedHost("请实现功能")]),
+      makeEvent([core], [assistantText("先看代码")]),
       "compaction",
     );
     expectMismatch(phaseSkip(truncatedHarness), {
