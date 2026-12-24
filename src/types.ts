@@ -6,8 +6,8 @@
  * 这几个字段，保持结构兼容可以让纯逻辑单测不依赖 opencode 运行时。
  */
 
-/** 本插件注册的四种 session hook。 */
-export type RequestKind = "context" | "compaction" | "generate" | "title";
+/** 本插件注册的三种 session hook。title 完全不参与主链监控，不在此注册。 */
+export type RequestKind = "context" | "compaction" | "generate";
 
 export interface ModelRefLike {
   readonly providerID: string;
@@ -41,11 +41,16 @@ export interface MessageLike {
   readonly providerMetadata?: Record<string, Record<string, unknown>>;
 }
 
-/** 四种 hook 事件的公共结构。title 事件没有 agent 字段。 */
+/** 三种 hook 事件的公共结构。 */
 export interface GuardEventLike {
   readonly sessionID: string;
   readonly model: ModelRefLike;
   system: SystemPartLike[];
+  /**
+   * compaction 事件可能被上游预置结果，从而跳过真实模型请求。
+   * Guard 在最后执行，能看到该字段；非 undefined 表示本次不是实际出站请求。
+   */
+  readonly result?: unknown;
   /**
    * 真实 hook 事件的 messages 属性可替换；phase 恢复会先在本地构造完整下一数组，
    * 再一次性赋值，避免恢复 host 与追加提示之间出现半修改。
@@ -106,7 +111,7 @@ export interface ModelSnapshot {
   readonly variant?: string;
 }
 
-/** 某 session 最近一次请求（mem 修复后的最终状态）。 */
+/** 主链上最近一次 context 请求（安全修复后的实际出站状态）。 */
 export interface RequestSnapshot {
   readonly kind: RequestKind;
   readonly agent?: string;
@@ -121,12 +126,24 @@ export interface RequestSnapshot {
    */
   readonly messageParts?: readonly (readonly MessagePartSpan[])[] | undefined;
   readonly at: number;
+  /** Guard 内部的每 session 请求序号（仅主链 context 提交时写入快照），不写入日志对象本身。 */
+  seq?: number;
 }
 
 /** 上游最近一次只含一个记忆块的独立副本，自动修复不覆盖此参照。 */
 export interface MemoryBaseline {
   readonly parts: readonly SystemPartLike[];
   readonly memIndex: number;
+}
+
+/**
+ * 公开事件订阅收到的原始事件（防御式读取）。
+ * 真实形状为 `{ id, type, data }`，本插件只读取 type/id/data 中的计数与标识字段。
+ */
+export interface PublicEventLike {
+  readonly type?: unknown;
+  readonly id?: unknown;
+  readonly data?: unknown;
 }
 
 /** JSONL 日志事件。所有事件至少包含 type，ts 由 logger 补齐。 */

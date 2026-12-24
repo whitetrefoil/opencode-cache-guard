@@ -124,8 +124,9 @@ describe("phase reminder 恢复", () => {
     expect(fix?.reminderTextLength).toBe(REMINDER_TEXT.length);
     expect(fix?.hintAppended).toBe(true);
 
-    // phase 在快照之后执行：last 仍是恢复前的 compaction 消息，donor 不被 compaction 更新。
-    expect(harness.state.get("ses_test")?.last?.messages).toHaveLength(compactionMessages.length);
+    // compaction 不覆盖主链基线：lastContext 仍是 donor 的 context 快照，
+    // 恢复只影响本次出站评估，临时提示与 suffix 都不进入主链快照。
+    expect(harness.state.get("ses_test")?.lastContext?.messages).toHaveLength(donorMessages.length);
     expect(harness.state.get("ses_test")?.phaseDonor?.messageCount).toBe(3);
   });
 
@@ -1080,15 +1081,17 @@ describe("phase 专用严格指纹", () => {
 });
 
 describe("phase 状态隔离与只读诊断", () => {
-  test("首条 generate/compaction 请求只建基线，不写 phase 日志", async () => {
+  test("首条 generate/compaction 不建主链基线，也不写 phase 日志", async () => {
     const { core } = caseParts();
     const generateHarness = createHarness();
     await generateHarness.guard.handle(makeEvent([core], [userText("一")]), "generate");
     expect(generateHarness.events).toHaveLength(0);
+    expect(generateHarness.state.get("ses_test")?.lastContext).toBeUndefined();
 
     const compactionHarness = createHarness();
     await compactionHarness.guard.handle(makeEvent([core], [userText("一")]), "compaction");
     expect(compactionHarness.events).toHaveLength(0);
+    expect(compactionHarness.state.get("ses_test")?.lastContext).toBeUndefined();
   });
 
   test("临时提示不进入快照与 donor，后续相同请求不会仅因提示产生伪造差异", async () => {
@@ -1102,18 +1105,21 @@ describe("phase 状态隔离与只读诊断", () => {
     expect(phaseFix(harness)).toBeDefined();
 
     const entry = harness.state.get("ses_test");
-    expect(entry?.last?.messages).toHaveLength(4);
+    // 主链快照仍是 donor 的 context（3 条），compaction 的 suffix 与临时提示都不进入它。
+    expect(entry?.lastContext?.messages).toHaveLength(3);
     expect(entry?.phaseDonor?.messageCount).toBe(3);
     expect(entry?.phaseDonor?.part.text).toBe(REMINDER_TEXT);
-    expect(JSON.stringify(entry?.last)).not.toContain("For this compaction only");
+    expect(JSON.stringify(entry?.lastContext)).not.toContain("For this compaction only");
     expect(JSON.stringify(entry?.phaseDonor)).not.toContain("For this compaction only");
 
-    // 下一条请求与 phase 修改前的 compaction 快照完全一致：不应新增 violation。
+    // 下一条主链 context 与 donor 历史一致时不应新增 violation：
+    // 临时提示没有污染主链快照，因此不会制造伪造差异，只记正常 chain-edge。
     const beforeCount = harness.events.length;
-    const sameAgain = makeEvent([core], [...strippedHistory(), assistantText("工具执行后的回复")]);
+    const sameAgain = makeEvent([core], structuredClone(donorMessages));
     await harness.guard.handle(sameAgain, "context");
     const newEvents = harness.events.slice(beforeCount);
     expect(newEvents.some((event) => event.type === "violation")).toBe(false);
+    expect(newEvents.map((event) => event.type)).toContain("chain-edge");
   });
 
   test("同一 compaction 事件重入不会重复注入或追加提示", async () => {
@@ -1250,7 +1256,7 @@ describe("phase 状态隔离与只读诊断", () => {
     expect(stableStringify(harness.state.get("ses_test")?.phaseDonor)).toBe(donorSnapshot);
   });
 
-  test("title 与失败的 compaction 不更新 donor", async () => {
+  test("generate 旁路与失败的 compaction 不更新 donor", async () => {
     const harness = createHarness();
     const { core } = caseParts();
     const { messages: donorMessages } = contextHistory();
@@ -1258,8 +1264,8 @@ describe("phase 状态隔离与只读诊断", () => {
     const donorSnapshot = stableStringify(harness.state.get("ses_test")?.phaseDonor);
 
     await harness.guard.handle(
-      makeEvent([core], [userText("生成标题")], { agent: undefined }),
-      "title",
+      makeEvent([core], [userText("旁路生成请求")]),
+      "generate",
     );
     await harness.guard.handle(
       makeEvent([core], [strippedHost("前缀不同"), assistantText("先看代码"), userText("继续")]),
@@ -1308,7 +1314,7 @@ describe("phase 状态隔离与只读诊断", () => {
     expect(phaseEvents(harness, "phase-diagnostic").at(-1)?.status).toBe(
       "reminder-missing-with-matching-prefix",
     );
-    expect(harness.state.get("ses_test")?.lastWithMemory?.memIndex).toBe(1);
+    expect(harness.state.get("ses_test")?.lastContextWithMemory?.memIndex).toBe(1);
     expect(harness.state.get("ses_test")?.phaseDonor).toBeDefined();
   });
 });

@@ -26,7 +26,7 @@ describe("session 状态 LRU", () => {
     const first = state.getOrCreate("a");
     state.getOrCreate("b");
 
-    first.last = undefined;
+    first.lastContext = undefined;
     state.getOrCreate("a");
     state.getOrCreate("c");
 

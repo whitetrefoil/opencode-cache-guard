@@ -183,6 +183,20 @@ export function summarize(record: LogEvent): string {
         `status=${String(record.status)} messages=${String(record.messageCount)} tags=${String(record.taggedPartCount)}`,
       );
       break;
+    case "chain-edge":
+    case "transition":
+      parts.push(
+        `seq=${String(record.requestSeq)} prevBytes=${String(record.prevTotalBytes)} commonBytes=${String(record.commonPrefixBytes)}`,
+      );
+      break;
+    case "model-switch":
+      parts.push(`seq=${String(record.requestSeq)}`);
+      break;
+    case "usage":
+      parts.push(
+        `source=${String(record.source)} tokensState=${String(record.tokensState)} seq=${String(record.requestSeq)}`,
+      );
+      break;
     case "warning":
       parts.push(`code=${String(record.code)} ${truncate(String(record.message ?? ""), 200)}`);
       break;

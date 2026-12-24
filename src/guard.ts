@@ -9,6 +9,7 @@ import {
 import type { PhaseCompactionPlan } from "./phase";
 import { StateStore } from "./state";
 import type { SessionEntry } from "./state";
+import { processPublicEvent } from "./usage";
 import type {
   GuardEventLike,
   LogEvent,
@@ -35,9 +36,15 @@ const MESSAGE_EXCERPT_LIMIT = 120;
 export interface Guard {
   /**
    * 处理一次请求 hook。内部错误会被捕获并记录，绝不会向 opencode 抛出。
-   * 直接修改 event.system 以完成 mem 修复；phase 逻辑在快照之后修改出站 messages。
+   * 主链基线是每 session 的 lastContext：context 更新它，
+   * compaction 只与它比较、generate 完全旁路（只保留 mem 修复与 phase 只读诊断）。
    */
   handle(event: GuardEventLike, kind: RequestKind): Promise<void>;
+  /**
+   * 处理一条公开事件（step/compaction 生命周期与 usage）。
+   * 同步完成状态变更后异步写日志，绝不抛出，也不等待模型响应。
+   */
+  handlePublicEvent(event: unknown): Promise<void>;
 }
 
 export interface GuardDependencies {
@@ -67,6 +74,26 @@ export function createGuard(dependencies: GuardDependencies): Guard {
         // 未提交的修复和差异日志一并丢弃，避免误报成功。
         logs.length = 0;
         logs.push({ type: "error", scope: "hook", kind, sessionID, ...errorDetails(cause) });
+        // 本条 context 的一次性转换标记绝不能泄漏到下一条：即使快照等步骤抛错也立即作废。
+        if (kind === "context" && sessionID) {
+          try {
+            const entry = state.get(sessionID);
+            if (entry) entry.pendingTransition = undefined;
+          } catch {
+            // 清理失败不得掩盖原始错误通道。
+          }
+        }
+      }
+      await Promise.all(logs.map((record) => writeEvent(logger, record)));
+    },
+    async handlePublicEvent(event) {
+      const logs: LogEvent[] = [];
+      let sessionID: string | undefined;
+      try {
+        sessionID = processPublicEvent(event, state, logs);
+      } catch (cause) {
+        logs.length = 0;
+        logs.push({ type: "error", scope: "event", sessionID, ...errorDetails(cause) });
       }
       await Promise.all(logs.map((record) => writeEvent(logger, record)));
     },
@@ -94,15 +121,38 @@ function processRequest(
     }
   }
 
-  const previous = session.last;
-  const baseline = session.lastWithMemory;
+  // 单主链：前驱恒为上一条主链 context。compaction 只与它比较而不覆盖它；
+  // generate 旁路，不进入主链 violation，也不更新主链基线与 mem 参照。
+  const previous = session.lastContext;
+  const predecessorSeq = session.lastContextSeq ?? 0;
+  const baseline = session.lastContextWithMemory;
+  // 上游已预置 compaction 结果时本次没有真实模型请求：只记录尝试，
+  // 不当作实际出站请求做修复或缓存破坏判定，历史转换仍由 ended/failed 决定。
+  const presetCompactionResult = kind === "compaction" && event.result !== undefined;
+  // 本次请求的内部序号先只预留，状态提交成功时才写入计数器，避免失败请求留下空洞。
+  const seq = (session.requestSeq ?? 0) + 1;
+  // compaction 成功后等待消费的转换标记必须仍绑定当前主链前驱才有效。
+  const transition =
+    kind === "context" && session.pendingTransition?.prevSeq === predecessorSeq
+      ? session.pendingTransition
+      : undefined;
+  // 立即从 session 摘除转换标记（本条处理内用本地变量判定）：
+  // 后续任何步骤抛错都不会让它泄漏到下一条 context；提交时再清除是幂等兜底。
+  if (kind === "context") session.pendingTransition = undefined;
+
   let fixed = false;
+  let memFixLogIndex = -1;
+  let memFixIndex = 0;
+  let memFixShape: string | undefined;
 
-  let system = event.system;
+  const upstreamSystem = event.system;
+  let system = upstreamSystem;
   let reportNoBaseline = false;
-  const memIndexes = findMemoryPartIndexes(system);
+  const memIndexes = presetCompactionResult ? [] : findMemoryPartIndexes(system);
 
-  if (memIndexes.length === 0) {
+  if (presetCompactionResult) {
+    // 预置结果跳过真实请求：不检查、不修复，也不产生任何修复诊断。
+  } else if (memIndexes.length === 0) {
     if (baseline) {
       const plan = planMemoryRestore(system, baseline);
       if (plan.kind === "restore") {
@@ -110,6 +160,8 @@ function processRequest(
         system = [...system];
         system.splice(plan.index, 0, structuredClone(plan.part));
         fixed = true;
+        memFixIndex = plan.index;
+        memFixShape = plan.shape;
         logs.push({
           type: "fix",
           rule: MEMORY_RULE,
@@ -119,6 +171,7 @@ function processRequest(
           memTextLength: plan.part.text.length,
           shape: plan.shape,
         });
+        memFixLogIndex = logs.length - 1;
       } else {
         logs.push({
           type: "fix-skipped",
@@ -198,52 +251,229 @@ function processRequest(
     }
   }
 
-  // 先修复再快照：last 表示修复后的最终状态，用于「只追加」监控。
-  const current = snapshotRequest(
-    { system, messages, model: event.model, agent: event.agent, sessionID },
-    kind,
-    now(),
-  );
-  if (previous) {
-    const diff = diffRequestSnapshots(previous, current);
-    if (diff) {
-      // 仅 violation 顶层新增两个 UTF-8 字节数字段，供下游计算近似缓存破坏率；
-      // 既有 system/messages 子对象键集合保持不变，其他事件不带这两个字段。
-      const { prevTotalBytes, commonPrefixBytes } = estimatePrefixBreakBytes(previous, current);
-      logs.push({
-        type: "violation",
-        sessionID,
+  // mem 与 phase 在同一次比较时点统一处理：先在本地构造修复后的候选
+  // （mem 候选 system、phase 候选 messages），对候选做快照并与主链前驱比较。
+  // phase 恢复候选包含插回的 reminder 与末尾追加的临时提示；提示只是末尾追加，
+  // 不会造成前缀破坏，且临时提示不进入主链快照（compaction 本就不提交主链）。
+  // mem 与 phase 的出站赋值独立提交、互不回滚：哪一项成功就按哪一项的实际出站评估，
+  // 由下方预先备好各组合快照（全部从本地已知候选构造，不重新读取 event.system/messages）。
+  const plan =
+    previous && kind === "compaction" && !presetCompactionResult
+      ? planPhaseCompaction(messages, session.phaseDonor)
+      : undefined;
+  const phaseRestore = plan?.kind === "restore" ? plan : undefined;
+
+  let current: RequestSnapshot | undefined;
+  let noPhaseCurrent: RequestSnapshot | undefined;
+  let noMemCurrent: RequestSnapshot | undefined;
+  let neitherCurrent: RequestSnapshot | undefined;
+  if (!presetCompactionResult) {
+    const at = now();
+    const snapshotOf = (candidateSystem: SystemPartLike[], candidateMessages: MessageLike[]): RequestSnapshot =>
+      snapshotRequest(
+        { system: candidateSystem, messages: candidateMessages, model: event.model, agent: event.agent, sessionID },
         kind,
-        prevKind: previous.kind,
-        agent: current.agent ?? null,
-        model: current.model,
-        systemChanged: diff.systemChanged,
-        messagesChanged: diff.messagesChanged,
-        prevTotalBytes,
-        commonPrefixBytes,
-        system: diff.system,
-        messages: diff.messages,
-        fixed,
-      });
+        at,
+      );
+    const candidateMessages = phaseRestore ? phaseRestore.messages : messages;
+    current = snapshotOf(system, candidateMessages);
+    if (phaseRestore) noPhaseCurrent = snapshotOf(system, messages);
+    if (fixed) noMemCurrent = snapshotOf(upstreamSystem, candidateMessages);
+    if (fixed && phaseRestore) neitherCurrent = snapshotOf(upstreamSystem, messages);
+  }
+
+  // 出站赋值在状态提交之前完成，但两项独立：mem 赋值失败取消其 fix 成功声明，
+  // 按实际未修复 system 继续快照比较与状态推进/转换消费，phase 仍可独立尝试；
+  // phase 赋值失败同理按实际未恢复 messages 评估。
+  let phaseFixed = false;
+  let memApplied = fixed;
+  if (!presetCompactionResult) {
+    if (fixed) {
+      try {
+        event.system = system;
+      } catch {
+        memApplied = false;
+        if (memFixLogIndex >= 0) {
+          logs[memFixLogIndex] = {
+            type: "fix-skipped",
+            rule: MEMORY_RULE,
+            sessionID,
+            kind,
+            prevKind: previous?.kind ?? null,
+            reason: "commit-failed",
+            index: memFixIndex,
+            shape: memFixShape,
+          };
+        }
+        current = noMemCurrent ?? current;
+      }
+    }
+    if (plan) {
+      if (plan.kind === "skip") {
+        logs.push({
+          type: "fix-skipped",
+          rule: PHASE_RULE,
+          sessionID,
+          kind,
+          reason: plan.reason,
+          ...plan.details,
+        });
+      } else if (applyPhaseRestore(event, plan)) {
+        phaseFixed = true;
+        logs.push({
+          type: "fix",
+          rule: PHASE_RULE,
+          sessionID,
+          kind,
+          index: plan.messageIndex,
+          partIndex: plan.partIndex,
+          messageCount: plan.messageCount,
+          reminderTextLength: reminderTextLength(plan.part),
+          hintAppended: true,
+        });
+      } else {
+        logs.push({
+          type: "fix-skipped",
+          rule: PHASE_RULE,
+          sessionID,
+          kind: "compaction",
+          reason: "history-mismatch",
+          messageCount: plan.messageCount,
+          taggedPartCount: 0,
+          hostShapeOk: false,
+          firstMismatchMessageIndex: null,
+          firstMismatchPartIndex: null,
+          firstMismatchReason: "commit-failed",
+        });
+        // 按实际已提交组合选快照：mem 已提交用未恢复候选，未提交用两者皆未提交的候选。
+        current = memApplied ? (noPhaseCurrent ?? current) : (neitherCurrent ?? noPhaseCurrent ?? current);
+      }
     }
   }
 
-  // 自动补回的记忆不作为新参照，尤其不能让情形 B 丢掉原始尾段。
-  const nextBaseline = memIndexes.length === 1 ? captureMemory(system, memIndexes[0]!) : baseline;
-  const diagnostic = previous && kind === "generate" ? diagnosePhase(messages, session.phaseDonor) : undefined;
-  const plan = previous && kind === "compaction" ? planPhaseCompaction(messages, session.phaseDonor) : undefined;
+  // violation 表示安全修复后实际出站请求仍存在的非追加主链变化；
+  // 修复前的问题只看 fix 诊断，完全修复后不虚报残余 violation。
+  const diff = previous && current ? diffRequestSnapshots(previous, current) : null;
+  const bytes = previous && current ? estimatePrefixBreakBytes(previous, current) : { prevTotalBytes: 0, commonPrefixBytes: 0 };
+  const anyFixed = memApplied || phaseFixed;
+  const modelChanged =
+    previous && current ? stableStringify(previous.model) !== stableStringify(current.model) : false;
 
-  if (fixed) event.system = system;
-  session.last = current;
-  session.lastWithMemory = nextBaseline;
-  if (reportNoBaseline) session.noBaselineReported = true;
-
-  if (diagnostic && session.lastPhaseDiagnostic !== diagnostic.status) {
-    session.lastPhaseDiagnostic = diagnostic.status;
-    logs.push({ type: "phase-diagnostic", sessionID, kind, ...diagnostic });
+  if (kind === "context" && previous && current) {
+    if (transition) {
+      logs.push({
+        type: "transition",
+        sessionID,
+        kind: "context",
+        requestSeq: seq,
+        compactionSeq: transition.compactionSeq,
+        prevRequestSeq: predecessorSeq,
+        systemChanged: diff?.systemChanged ?? false,
+        messagesChanged: diff?.messagesChanged ?? false,
+        prevTotalBytes: bytes.prevTotalBytes,
+        commonPrefixBytes: bytes.commonPrefixBytes,
+        model: current.model,
+        prevModel: previous.model,
+      });
+      // 历史替换本身是预期转换，不进主链异常统计。
+      if (modelChanged) {
+        // 同缓存域才报意外 violation：跨模型时 system 差异不按普通改写报告，只单列切换。
+        logs.push({
+          type: "model-switch",
+          sessionID,
+          kind: "context",
+          requestSeq: seq,
+          prevRequestSeq: predecessorSeq,
+          prevModel: previous.model,
+          model: current.model,
+          systemChanged: diff?.systemChanged ?? false,
+          messagesChanged: diff?.messagesChanged ?? false,
+        });
+      } else if (diff?.systemChanged) {
+        // 同模型下的独立 system 异常仍须以 violation 可见，不得被转换吞掉。
+        logs.push(violationLog(sessionID, kind, previous, current, diff, bytes, anyFixed, seq, true));
+      }
+    } else if (modelChanged) {
+      // provider/model 切换后前缀不再属于同一可比缓存域：重建基线，不按普通改写报告。
+      logs.push({
+        type: "model-switch",
+        sessionID,
+        kind: "context",
+        requestSeq: seq,
+        prevRequestSeq: predecessorSeq,
+        prevModel: previous.model,
+        model: current.model,
+        systemChanged: diff?.systemChanged ?? false,
+        messagesChanged: diff?.messagesChanged ?? false,
+      });
+    } else if (diff) {
+      logs.push(violationLog(sessionID, kind, previous, current, diff, bytes, anyFixed, seq, false));
+    } else {
+      // 正常可比的追加边：记录分母，使全链字节比例可统计。这只是结构估算，不是实际 token 损失。
+      logs.push({
+        type: "chain-edge",
+        sessionID,
+        kind: "context",
+        requestSeq: seq,
+        prevRequestSeq: predecessorSeq,
+        prevTotalBytes: bytes.prevTotalBytes,
+        commonPrefixBytes: bytes.commonPrefixBytes,
+        model: current.model,
+      });
+    }
+  } else if (kind === "compaction" && previous && current && modelChanged) {
+    // compaction 模型与主链不在同一可比缓存域：不按普通改写报 violation，
+    // 只记模型切换并保留尝试绑定，转换仍由 ended/failed 决定。
+    logs.push({
+      type: "model-switch",
+      sessionID,
+      kind: "compaction",
+      requestSeq: seq,
+      prevRequestSeq: predecessorSeq,
+      prevModel: previous.model,
+      model: current.model,
+      systemChanged: diff?.systemChanged ?? false,
+      messagesChanged: diff?.messagesChanged ?? false,
+    });
+  } else if (kind === "compaction" && previous && current && diff) {
+    logs.push(violationLog(sessionID, kind, previous, current, diff, bytes, anyFixed, seq, false));
   }
-  // phase 的临时提示只进入出站请求，不进入快照。
-  if (plan) commitPhase(event, sessionID, plan, logs);
+
+  // 自动补回的记忆不作为新参照，尤其不能让情形 B 丢掉原始尾段；
+  // 只有主链 context 才更新 mem 参照，generate/compaction 只读使用。
+  const nextBaseline =
+    kind === "context" && memIndexes.length === 1 ? captureMemory(system, memIndexes[0]!) : baseline;
+  const diagnostic = previous && kind === "generate" ? diagnosePhase(messages, session.phaseDonor) : undefined;
+
+  if (kind === "context" && current) {
+    current.seq = seq;
+    session.lastContext = current;
+    session.lastContextSeq = seq;
+    session.requestSeq = seq;
+    session.lastContextWithMemory = nextBaseline;
+    if (reportNoBaseline) session.noBaselineReported = true;
+    // 本条 context 已消费转换标记（匹配时）或判定其过期（不匹配时），
+    // 都不得让迟到的标记豁免下一条。pendingCompaction 不在此清除：
+    // 主链推进不忘记未终止尝试，其迟到终止只能按未结算计数与前驱匹配结算。
+    session.pendingTransition = undefined;
+  } else if (kind === "compaction") {
+    session.requestSeq = seq;
+    // 只记录本次尝试并绑定主链前驱，不表示历史已转换，也不覆盖主链基线。
+    // primary usage 不绑定 Guard 序号（保守收敛），此处不登记任何 step 等待状态。
+    const unsettled = (session.unsettledCompactionCount ?? 0) + 1;
+    session.unsettledCompactionCount = unsettled;
+    session.pendingCompaction = {
+      seq,
+      prevSeq: predecessorSeq,
+      ambiguous: unsettled > 1,
+    };
+  } else if (kind === "generate") {
+    if (reportNoBaseline) session.noBaselineReported = true;
+    if (diagnostic && session.lastPhaseDiagnostic !== diagnostic.status) {
+      session.lastPhaseDiagnostic = diagnostic.status;
+      logs.push({ type: "phase-diagnostic", sessionID, kind, ...diagnostic });
+    }
+  }
 }
 
 function captureMemory(system: SystemPartLike[], memIndex: number): MemoryBaseline | undefined {
@@ -274,53 +504,40 @@ function hasSharedMemory(value: unknown, seen: Set<object>): boolean {
   );
 }
 
-function commitPhase(
-  event: GuardEventLike,
+/**
+ * 构造 violation 日志。仅顶层新增字节数字段供下游计算近似缓存破坏率；
+ * 既有 system/messages 子对象键集合保持不变，其他事件不带这两个字段。
+ * requestSeq 是 Guard 内部序号；transition 标记该 violation 发生在预期转换边上
+ * （独立 system 异常），普通主链边为 false。
+ */
+function violationLog(
   sessionID: string,
-  plan: PhaseCompactionPlan,
-  logs: LogEvent[],
-): void {
-  const kind = "compaction";
-  if (plan.kind === "skip") {
-    logs.push({
-      type: "fix-skipped",
-      rule: PHASE_RULE,
-      sessionID,
-      kind,
-      reason: plan.reason,
-      ...plan.details,
-    });
-    return;
-  }
-
-  if (!applyPhaseRestore(event, plan)) {
-    logs.push({
-      type: "fix-skipped",
-      rule: PHASE_RULE,
-      sessionID,
-      kind,
-      reason: "history-mismatch",
-      messageCount: plan.messageCount,
-      taggedPartCount: 0,
-      hostShapeOk: false,
-      firstMismatchMessageIndex: null,
-      firstMismatchPartIndex: null,
-      firstMismatchReason: "commit-failed",
-    });
-    return;
-  }
-
-  logs.push({
-    type: "fix",
-    rule: PHASE_RULE,
+  kind: RequestKind,
+  previous: RequestSnapshot,
+  current: RequestSnapshot,
+  diff: SnapshotDiff,
+  bytes: PrefixBreakEstimate,
+  fixed: boolean,
+  seq: number,
+  transition: boolean,
+): LogEvent {
+  return {
+    type: "violation",
     sessionID,
     kind,
-    index: plan.messageIndex,
-    partIndex: plan.partIndex,
-    messageCount: plan.messageCount,
-    reminderTextLength: reminderTextLength(plan.part),
-    hintAppended: true,
-  });
+    prevKind: previous.kind,
+    agent: current.agent ?? null,
+    model: current.model,
+    systemChanged: diff.systemChanged,
+    messagesChanged: diff.messagesChanged,
+    prevTotalBytes: bytes.prevTotalBytes,
+    commonPrefixBytes: bytes.commonPrefixBytes,
+    requestSeq: seq,
+    transition,
+    system: diff.system,
+    messages: diff.messages,
+    fixed,
+  };
 }
 
 /**
@@ -352,8 +569,16 @@ function reminderTextLength(part: Record<string, unknown>): number {
 /* -------------------------------------------------------------------------- */
 
 export function snapshotRequest(event: GuardEventLike, kind: RequestKind, at: number): RequestSnapshot {
+  // 顶层稀疏 messages 必须在任何出站赋值前拒绝：map 会保留空洞并在后续比较才爆，
+  // 那时 mem 可能已提交。所有组合快照都在赋值前构造，故在此显式检查所有索引存在并抛错。
+  const messages = event.messages;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (!(index in messages)) {
+      throw new Error("messages 数组存在空洞，无法精确快照");
+    }
+  }
   // 同一次规范化同时产出消息快照与内部逐 part 跨度，避免为字节数重复读取/序列化。
-  const normalizedMessages = event.messages.map(normalizeMessageWithParts);
+  const normalizedMessages = messages.map(normalizeMessageWithParts);
   return {
     kind,
     agent: event.agent,

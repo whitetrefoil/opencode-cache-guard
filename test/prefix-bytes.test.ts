@@ -262,7 +262,7 @@ describe("violation 字节估算的 messages 分歧", () => {
 });
 
 describe("violation 日志的字节字段契约", () => {
-  test("violation 顶层新增两键且既有子对象键集合完全不变", async () => {
+  test("violation 顶层字段契约且既有子对象键集合完全不变", async () => {
     const harness = createHarness();
     await harness.guard.handle(
       makeEvent(
@@ -300,9 +300,11 @@ describe("violation 日志的字节字段契约", () => {
       "model",
       "prevKind",
       "prevTotalBytes",
+      "requestSeq",
       "sessionID",
       "system",
       "systemChanged",
+      "transition",
       "type",
     ]);
     expect(JSON.stringify(serialized)).not.toContain('"messageParts"');
@@ -332,7 +334,7 @@ describe("violation 日志的字节字段契约", () => {
 
     // 逐 part 跨度只存在于内存快照的独立字段，不污染 MessageSnapshot 本身
     const entry = harness.state.get("ses_test");
-    expect(Object.keys(entry!.last!.messages[0]!).sort()).toEqual([
+    expect(Object.keys(entry!.lastContext!.messages[0]!).sort()).toEqual([
       "hash",
       "head",
       "partCount",
@@ -340,7 +342,7 @@ describe("violation 日志的字节字段契约", () => {
       "tail",
       "textLength",
     ]);
-    expect(entry!.last!.messageParts?.[0]?.[0]?.bytes).toBe(5);
+    expect(entry!.lastContext!.messageParts?.[0]?.[0]?.bytes).toBe(5);
   });
 
   test("fix 等其他事件不带 prevTotalBytes 与 commonPrefixBytes", async () => {
