@@ -14,6 +14,7 @@ import type {
   LogEvent,
   MemoryBaseline,
   MessageLike,
+  MessagePartSpan,
   MessageSnapshot,
   RequestKind,
   RequestSnapshot,
@@ -206,6 +207,9 @@ function processRequest(
   if (previous) {
     const diff = diffRequestSnapshots(previous, current);
     if (diff) {
+      // 仅 violation 顶层新增两个 UTF-8 字节数字段，供下游计算近似缓存破坏率；
+      // 既有 system/messages 子对象键集合保持不变，其他事件不带这两个字段。
+      const { prevTotalBytes, commonPrefixBytes } = estimatePrefixBreakBytes(previous, current);
       logs.push({
         type: "violation",
         sessionID,
@@ -215,6 +219,8 @@ function processRequest(
         model: current.model,
         systemChanged: diff.systemChanged,
         messagesChanged: diff.messagesChanged,
+        prevTotalBytes,
+        commonPrefixBytes,
         system: diff.system,
         messages: diff.messages,
         fixed,
@@ -346,12 +352,15 @@ function reminderTextLength(part: Record<string, unknown>): number {
 /* -------------------------------------------------------------------------- */
 
 export function snapshotRequest(event: GuardEventLike, kind: RequestKind, at: number): RequestSnapshot {
+  // 同一次规范化同时产出消息快照与内部逐 part 跨度，避免为字节数重复读取/序列化。
+  const normalizedMessages = event.messages.map(normalizeMessageWithParts);
   return {
     kind,
     agent: event.agent,
     model: snapshotModel(event.model),
     system: event.system.map(snapshotSystemPart),
-    messages: event.messages.map(normalizeMessage),
+    messages: normalizedMessages.map((entry) => entry.snapshot),
+    messageParts: normalizedMessages.map((entry) => entry.parts),
     at,
   };
 }
@@ -373,6 +382,8 @@ export function snapshotSystemPart(part: SystemPartLike): SystemPartSnapshot {
     type,
     text,
     cache,
+    // UTF-8 字节数（非 .length 的 UTF-16 码元数）；只进内存快照，不进日志诊断对象。
+    bytes: Buffer.byteLength(text, "utf8"),
     hash: sha256(`system\u0000${type}\u0000${text}\u0000${cache}`),
   };
 }
@@ -390,21 +401,34 @@ export function systemPartFingerprint(part: SystemPartLike): string {
  * 消息元素级 metadata 不参与指纹。
  */
 export function normalizeMessage(message: MessageLike): MessageSnapshot {
+  return normalizeMessageWithParts(message).snapshot;
+}
+
+/**
+ * 规范化一条消息并同时保留内部逐 part 跨度（hash + UTF-8 字节数）。
+ * 跨度只供快照字节估算使用，不进入 `MessageSnapshot`、不会写入日志。
+ */
+function normalizeMessageWithParts(message: MessageLike): {
+  snapshot: MessageSnapshot;
+  parts: readonly MessagePartSpan[];
+} {
   const role = safeString(message?.role) ?? "unknown";
   const rawParts = contentParts(message?.content);
   const hashes: string[] = [];
   const texts: string[] = [];
+  const parts: MessagePartSpan[] = [];
   let textLength = 0;
 
   for (const rawPart of rawParts) {
     const normalized = normalizeContentPart(rawPart);
     hashes.push(normalized.hash);
+    parts.push({ hash: normalized.hash, bytes: normalized.bytes });
     textLength += normalized.text.length;
     if (normalized.text.length > 0) texts.push(normalized.text);
   }
 
   const display = texts.join("\n");
-  return {
+  const snapshot: MessageSnapshot = {
     role,
     hash: sha256(`message\u0000${role}\u0000${hashes.join("\u0001")}`),
     textLength,
@@ -412,6 +436,7 @@ export function normalizeMessage(message: MessageLike): MessageSnapshot {
     tail: tail(display, MESSAGE_EXCERPT_LIMIT),
     partCount: rawParts.length,
   };
+  return { snapshot, parts };
 }
 
 function contentParts(content: unknown): unknown[] {
@@ -420,7 +445,7 @@ function contentParts(content: unknown): unknown[] {
   return [content];
 }
 
-function normalizeContentPart(rawPart: unknown): { hash: string; text: string } {
+function normalizeContentPart(rawPart: unknown): { hash: string; text: string; bytes: number } {
   if (typeof rawPart === "string") {
     return textPartNormalized(rawPart);
   }
@@ -430,14 +455,17 @@ function normalizeContentPart(rawPart: unknown): { hash: string; text: string } 
       return textPartNormalized(part.text);
     }
   }
+  // 复用下面哈希所需的同一份稳定序列化结果计算字节数，不再重复序列化。
+  const serialized = stableStringify(rawPart);
   return {
-    hash: sha256(`part\u0000${stableStringify(rawPart)}`),
+    hash: sha256(`part\u0000${serialized}`),
     text: "",
+    bytes: Buffer.byteLength(serialized, "utf8"),
   };
 }
 
-function textPartNormalized(text: string): { hash: string; text: string } {
-  return { hash: sha256(`text\u0000${text}`), text };
+function textPartNormalized(text: string): { hash: string; text: string; bytes: number } {
+  return { hash: sha256(`text\u0000${text}`), text, bytes: Buffer.byteLength(text, "utf8") };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -602,6 +630,140 @@ export function diffMessages(
     prev: previous[firstDiffIndex] ?? null,
     curr: current[firstDiffIndex] ?? null,
   };
+}
+
+export interface PrefixBreakEstimate {
+  readonly prevTotalBytes: number;
+  readonly commonPrefixBytes: number;
+}
+
+/**
+ * 按「system 在前、messages 在后」的拼接内容流，估算上一轮请求与本轮请求的
+ * 公共前缀字节数，以及上一轮请求的总字节数。下游据此计算近似缓存破坏率
+ * `(prevTotalBytes - commonPrefixBytes) / prevTotalBytes`，和变更点后原本
+ * 还有多少字节 `prevTotalBytes - commonPrefixBytes`。
+ *
+ * 口径（明确接受的近似）：
+ * - 只统计 system + messages，不含 tools；
+ * - 只累加内容 part 的字节（text part 的文本、非文本 part 的稳定序列化），
+ *   不含 role、JSON 外壳、分隔符等框架字节，也不含 tokenizer 边界；
+ * - system 在首个分歧 part 内精确到码点边界（且不落入 UTF-16 代理对中间），
+ *   messages 只精确到 part 边界：分歧 part 之后的字节都不计入公共前缀；
+ * - 以原请求（上一轮）为基准衡量「首个分歧点之后原本有多少字节」：尾部纯
+ *   截断时 `prevTotalBytes - commonPrefixBytes` 等于被截掉的尾部字节数，
+ *   但当前更短的请求本身仍可能全量命中缓存，不能直接读作破坏率。
+ */
+export function estimatePrefixBreakBytes(
+  previous: RequestSnapshot,
+  current: RequestSnapshot,
+): PrefixBreakEstimate {
+  const prevTotalBytes = requestTotalBytes(previous);
+  let commonPrefixBytes = 0;
+  const finish = (): PrefixBreakEstimate => ({
+    prevTotalBytes,
+    // 保证契约 `0 <= commonPrefixBytes <= prevTotalBytes`，即使手写快照的
+    // 字节字段与文本不一致也不会溢出。
+    commonPrefixBytes: Math.min(Math.max(commonPrefixBytes, 0), prevTotalBytes),
+  });
+
+  // 先比 system：任一分歧都会截断整个拼接流，后面的 messages 不再累加。
+  let systemIntact = true;
+  const commonSystem = Math.min(previous.system.length, current.system.length);
+  for (let index = 0; index < commonSystem; index += 1) {
+    const prevPart = previous.system[index]!;
+    const currPart = current.system[index]!;
+    if (prevPart.hash === currPart.hash) {
+      commonPrefixBytes += systemPartBytes(prevPart);
+      continue;
+    }
+    if (prevPart.text !== currPart.text) {
+      let charIndex = commonPrefixLength(prevPart.text, currPart.text);
+      // 避免 charIndex 落在 UTF-16 代理对中间：回退到完整码点边界。
+      while (charIndex > 0) {
+        const code = prevPart.text.charCodeAt(charIndex - 1);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          charIndex -= 1;
+        } else {
+          break;
+        }
+      }
+      commonPrefixBytes += Buffer.byteLength(prevPart.text.slice(0, charIndex), "utf8");
+    }
+    // 两侧 text 相同时仅 type/cache 不同：该 part 不贡献公共字节，从该 part 起算分歧。
+    systemIntact = false;
+    break;
+  }
+  if (systemIntact && previous.system.length !== current.system.length) {
+    // 公共下标全同但 part 数不同：公共字节停在已累加部分，段内已分歧。
+    systemIntact = false;
+  }
+  if (!systemIntact) return finish();
+
+  // 仅当 system 完全一致时才进入 messages 的逐 part 比对。
+  const commonMessages = Math.min(previous.messages.length, current.messages.length);
+  for (let index = 0; index < commonMessages; index += 1) {
+    const prevMessage = previous.messages[index]!;
+    const currMessage = current.messages[index]!;
+    if (prevMessage.role !== currMessage.role) break;
+
+    const prevParts = previous.messageParts?.[index];
+    const currParts = current.messageParts?.[index];
+    if (prevParts && currParts) {
+      const commonParts = Math.min(prevParts.length, currParts.length);
+      let diverged = false;
+      for (let partIndex = 0; partIndex < commonParts; partIndex += 1) {
+        if (prevParts[partIndex]!.hash !== currParts[partIndex]!.hash) {
+          diverged = true;
+          break;
+        }
+        commonPrefixBytes += spanBytes(prevParts[partIndex]!);
+      }
+      // 首个不同 part 或某侧 part 用尽（数量不同）即停止整个扫描：
+      // 本条消息内追加/缺失 part 后，其余内容都位于分歧点之后。
+      if (diverged || prevParts.length !== currParts.length) break;
+      continue;
+    }
+
+    // 降级：内部逐 part 跨度不可用时退为按整条消息哈希比较，
+    // 哈希相同则累加上一轮该消息的全部 part 字节，不同则停止。
+    if (prevMessage.hash !== currMessage.hash) break;
+    commonPrefixBytes += messageTotalBytes(previous, index);
+  }
+  return finish();
+}
+
+function sanitizeByteCount(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : fallback;
+}
+
+function systemPartBytes(part: SystemPartSnapshot): number {
+  // 手写快照缺 bytes 时按 text 现算降级；生产快照恒由 snapshotSystemPart 提供。
+  const text = typeof part?.text === "string" ? part.text : "";
+  return sanitizeByteCount(part?.bytes, Buffer.byteLength(text, "utf8"));
+}
+
+function spanBytes(span: MessagePartSpan): number {
+  return sanitizeByteCount(span?.bytes, 0);
+}
+
+function messageTotalBytes(snapshot: RequestSnapshot, index: number): number {
+  const parts = snapshot.messageParts?.[index];
+  if (parts) {
+    let total = 0;
+    for (const part of parts) total += spanBytes(part);
+    return total;
+  }
+  // 手写/旧快照没有逐 part 跨度时只能按 textLength 近似降级（生产快照恒有 messageParts）。
+  return sanitizeByteCount(snapshot.messages[index]?.textLength, 0);
+}
+
+function requestTotalBytes(snapshot: RequestSnapshot): number {
+  let total = 0;
+  for (const part of snapshot.system) total += systemPartBytes(part);
+  for (let index = 0; index < snapshot.messages.length; index += 1) {
+    total += messageTotalBytes(snapshot, index);
+  }
+  return total;
 }
 
 /* -------------------------------------------------------------------------- */

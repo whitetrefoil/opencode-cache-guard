@@ -62,6 +62,29 @@ export interface SystemPartSnapshot {
   readonly cache: string;
   /** type + text + cache 的 sha256。 */
   readonly hash: string;
+  /**
+   * text 的 UTF-8 字节数（`Buffer.byteLength(text, "utf8")`）。
+   * `snapshotSystemPart` 恒提供该字段；设为可选仅为兼容手写快照字面量，
+   * 缺失时由字节估算函数按 text 现算降级。该字段仅存于内存快照，不写入日志
+   * （日志走新建的诊断对象，键集合不变）。
+   */
+  readonly bytes?: number;
+}
+
+/**
+ * 消息内单个 part 的内部跨度信息：哈希与 UTF-8 字节数。
+ * 只放在 `RequestSnapshot.messageParts` 中，绝不写入 `MessageSnapshot`，
+ * 避免 `violation` 日志序列化 `messages.prev/curr` 时把逐 part 数组带进
+ * JSONL 单条约 8KB 的约束之外。
+ */
+export interface MessagePartSpan {
+  /** 与规范化时计算的 part 指纹相同。 */
+  readonly hash: string;
+  /**
+   * 该 part 的 UTF-8 字节数：文本 part 为文本字节数，非文本 part 为
+   * `stableStringify(rawPart)` 的字节数（复用规范化已算出的序列化结果）。
+   */
+  readonly bytes: number;
 }
 
 /**
@@ -90,6 +113,13 @@ export interface RequestSnapshot {
   readonly model: ModelSnapshot;
   readonly system: readonly SystemPartSnapshot[];
   readonly messages: readonly MessageSnapshot[];
+  /**
+   * 与 `messages` 下标平行的逐 part `{hash, bytes}` 内部列表，仅用于计算
+   * `violation` 顶层 `prevTotalBytes`/`commonPrefixBytes`。
+   * 设为可选：手写快照字面量缺失时按整条消息哈希降级比较。
+   * 它不属于 `MessageSnapshot`，不会被写入日志。
+   */
+  readonly messageParts?: readonly (readonly MessagePartSpan[])[] | undefined;
   readonly at: number;
 }
 

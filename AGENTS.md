@@ -60,6 +60,7 @@ bunx tsc --noEmit
 - **状态只在内存**：不持久化，LRU 上限 32；重启后首条请求重建基线。
 - **日志轮转与权限**：当前文件上限 10 MiB，保留 3 份备份。POSIX 专用目录权限 0700，文件 0600。异常正文和堆栈分别限制 1000 和 4000 字符，控制台摘要省略异常正文。
 - **日志包含提示词摘录**：单条 `violation` 控制在约 8KB 内；system 摘录每侧 ≤200 字符，消息摘录首尾各 ≤120 字符。
+- **`violation` 逐 part 字节只存内存快照**：逐 part `{hash, bytes}` 放在 `RequestSnapshot.messageParts`（与 `messages` 下标平行）及 `SystemPartSnapshot.bytes` 中，只用于计算顶层 `prevTotalBytes`/`commonPrefixBytes`；禁止把逐 part 数组或 `bytes` 加进 `MessageSnapshot`/`messages.prev`/`messages.curr` 或 system 诊断对象，否则会把整串数组序列化进 JSONL 并突破单条约 8KB 约束。既有子对象键集合必须保持不变。
 - **范围控制**：插件只读写 `event.system`（mem 修复）与出站 `event.messages`（phase 恢复/提示）、自身内存状态与日志目录；测试只使用系统临时目录。除日志目录与测试临时目录外，不修改仓库外文件。
 
 ## API 事实来源
@@ -95,7 +96,7 @@ bunx tsc --noEmit
 
 默认 `~/.local/share/opencode/cache-guard/events.jsonl`，一行一个 JSON，logger 自动补 `ts`。`kind`/`prevKind` 取触发 hook 名：`context` / `compaction` / `generate` / `title`。
 
-- `violation`：`sessionID`、`kind`、`prevKind`、`agent`、`model`、`systemChanged`、`messagesChanged`、`system`（含 `firstDiffIndex`/`charIndex`/摘录）、`messages`（含长度/`historyReplaced`/`historyShortened`）、`fixed`。
+- `violation`：`sessionID`、`kind`、`prevKind`、`agent`、`model`、`systemChanged`、`messagesChanged`、`prevTotalBytes`、`commonPrefixBytes`（顶层新增的两个整数，单位 UTF-8 字节；仅 `violation` 带，其他事件不带）、`system`（含 `firstDiffIndex`/`charIndex`/摘录）、`messages`（含长度/`historyReplaced`/`historyShortened`）、`fixed`。字节口径：只统计 system + messages（不含 tools）的内容 part 字节（文本 part 为文本字节数，非文本 part 为其稳定序列化字节数），不含 role/JSON 外壳/分隔符等框架字节；`prevTotalBytes` 为上一轮（mem 修复后）快照总字节数，`commonPrefixBytes` 为按「system 在前、messages 在后」拼接流计算的公共前缀字节数（`0 <= commonPrefixBytes <= prevTotalBytes`）。system 精确到首个分歧 part 内的码点边界（避免落入 UTF-16 代理对中间），messages 只精确到 part 边界；该指标以原请求为基准，尾部纯截断时差值是被截掉的尾部字节数，当前更短的请求本身仍可能全量命中缓存。下游近似缓存破坏率 = `(prevTotalBytes - commonPrefixBytes) / prevTotalBytes`（`prevTotalBytes` 为 0 时自行处理除零）。
 - `memory-changed`：`reason: "text" | "index"`、`prevIndex`、`currIndex`、长度与摘录。
 - `fix`：
   - mem 规则：`rule: "memory-context-restore"`、`kind`、`index`、`memTextLength`、`shape`；

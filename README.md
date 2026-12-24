@@ -67,7 +67,7 @@
 
 | `type` | 触发场景 | 关键字段 |
 | --- | --- | --- |
-| `violation` | 相邻请求的 system 不完全相同，或 messages 不是纯末尾追加 | `sessionID`、`kind`、`prevKind`、`agent`、`model`、`systemChanged`、`messagesChanged`、`system`、`messages`、`fixed` |
+| `violation` | 相邻请求的 system 不完全相同，或 messages 不是纯末尾追加 | `sessionID`、`kind`、`prevKind`、`agent`、`model`、`systemChanged`、`messagesChanged`、`prevTotalBytes`、`commonPrefixBytes`、`system`、`messages`、`fixed` |
 | `memory-changed` | 当前请求恰有一个 `memory_context`，但文本改变或索引移动 | `reason: "text" \| "index"`、`prevIndex`、`currIndex`、长度与摘录 |
 | `fix` | 命中可安全恢复的 `memory_context` 或 phase reminder 丢失形态并已恢复 | `rule`、`kind`、`index`（phase 规则为消息索引）；mem 规则另有 `memTextLength`、`shape`，phase 规则另有 `partIndex`、`messageCount`、`reminderTextLength`、`hintAppended` |
 | `fix-skipped` | 检测到 mem/phase 丢失或异常，但不能安全修复 | `rule`、`reason`；mem 规则 reason：`no-baseline`、`system-mismatch`、`multiple-memory-parts`、`ambiguous-baseline`；phase 规则 reason：`no-donor`、`reminder-present`、`history-mismatch`；phase 的 `history-mismatch` 另含 `firstMismatchMessageIndex`、`firstMismatchPartIndex`（消息级字段、截断或整体无效时为 `null`）、`firstMismatchReason`（`role`/`id`/`native`/`providerMetadata`/`content-shape`/`part-count`/`part-type`/`part-text`/`part-metadata`/`part-synthetic`/`part-cache`/`part-native`/`part-other`/`unsupported-value`/`truncated`/`host-shape`/`invalid-shape`/`commit-failed`/`unknown`），只记索引与原因类别，不含提示词正文 |
@@ -76,6 +76,24 @@
 | `error` | hook 或 setup 内部错误（已捕获，请求继续放行） | `scope`、`message`、`stack` |
 
 `violation.system` 包含 `prevLen`、`currLen`、`firstDiffIndex`、`charIndex`、`typeChanged`、`cacheChanged`，以及分歧 part 的 `before`/`after` 摘录。`violation.messages` 包含 `prevLen`、`currLen`、`firstDiffIndex`、`historyReplaced`、`historyShortened`，以及首个分歧消息的 `role`、`textLength`、`head`/`tail`。
+
+`violation` 顶层另有两个整数（单位：UTF-8 字节；只有 `violation` 带，其他事件不带）：
+
+- `prevTotalBytes`：上一轮请求（mem 修复后的快照）system + messages 全部内容 part 的总字节数，满足 `0 <= commonPrefixBytes <= prevTotalBytes`；
+- `commonPrefixBytes`：按「system 在前、messages 在后」的拼接内容流口径，上一轮与本轮从开头到首个分歧点为止的相同前缀字节数。
+
+据此可近似估算缓存破坏程度：
+
+- 近似缓存破坏率 = `(prevTotalBytes - commonPrefixBytes) / prevTotalBytes`（`prevTotalBytes` 为 0 时需自行避免除零）；
+- 变更点后原本还有多少字节 = `prevTotalBytes - commonPrefixBytes`。
+
+已知近似边界：
+
+- 口径只包含 **system + messages**，不含 `tools`，也不含 role、JSON 外壳、分隔符等框架开销，并忽略 tokenizer 边界；文本 part 按文本的 UTF-8 字节计数，非文本 part 按其稳定序列化文本的字节计数；
+- system 精确到首个分歧 part 内的码点边界（不会落入 UTF-16 代理对中间），messages 只精确到 part 边界（分歧 part 整体不计入），因此对 messages 而言略偏保守；
+- 该指标以**原请求（上一次请求）**为基准衡量「首个分歧点之后原本有多少字节」；纯尾部截断时它等于被截掉的尾部字节数，但当前更短的请求本身仍可能全量命中缓存，不能直接把该差值读作实际破坏量；
+- 这是字节层面的近似，不是 provider 实测的 `cache_read`/`cache_write`，真实命中情况仍需结合 provider 用量观测；
+- 历史旧日志没有这两个字段，下游读取时应容忍缺失。
 
 ## 监控语义
 
