@@ -113,8 +113,8 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
    }
    ```
 
-   - 必须排在所有插件末尾：hook 按注册顺序执行，只有排在最后才能看到其他插件对 `system`/`messages` 的最终修改。
-   - 配置热生效。setup 时通过 `ctx.plugin.list()` 尽力检查顺序，不在末尾时写 `warning` 事件；检查失败静默跳过。
+   - 必须排在所有普通（非内建）插件末尾：hook 按注册顺序执行，只有排在最后才能看到其他普通插件对 `system`/`messages` 的最终修改。
+   - 配置热生效。setup 时通过 `ctx.plugin.list()` 尽力检查顺序；`source.type === "builtin"` 的内建插件位置不受用户配置控制，不参与检查。后面仍有普通插件时写 `warning` 事件；检查失败静默跳过。
 
 3. 无需其他注册步骤。插件导出的是 opencode v2 的 `Plugin.define` 模块。
 
@@ -202,7 +202,7 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
 - **phase 严格匹配的保守跳过**：工具状态过渡、其他 synthetic part、同文换消息 ID、native/providerMetadata 变化、无法精确编码的值等若发生在宿主本身或其之前历史，仍会跳过恢复并记 `fix-skipped(history-mismatch)`；发生在宿主之后时不再单独阻断恢复（窄回退），残余差异仍由主链比较如实评估。窄例外仍只有已知的 ephemeral cache 窄例外（含其计入公共前缀计数）。
 - **mem 文本每轮变化时**（如含时间戳）会持续记 `memory-changed`，不修复；尾段 part 丢失不修（见 mem 一节）。
 - **usage 关联是保守收敛的**：primary 不绑定 Guard 序号（`requestSeq` 恒 `null`），只靠 `assistantMessageID` 供外部精确 join；compaction 只在唯一未结算、非歧义且前驱匹配时回填序号。去重集合上限 256 条（按插入顺序淘汰最旧），超长会话的极端迟到事件可能被重新处理。
-- 插件顺序检查依赖 `ctx.plugin.list()` 返回形状；调用失败或拿不到自身 id 时跳过检查，不影响运行。
+- 插件顺序检查依赖 `ctx.plugin.list()` 返回形状；忽略 `source.type === "builtin"` 的内建插件，缺少 `source` 的旧形状仍按普通插件处理。调用失败或拿不到自身 id 时跳过检查，不影响运行。
 
 ## 开发
 

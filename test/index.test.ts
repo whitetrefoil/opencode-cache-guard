@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import plugin, { runPublicEventLoop } from "../src/index";
+import plugin, { inspectPluginOrder, runPublicEventLoop } from "../src/index";
+import type { LogEvent } from "../src/types";
 
 describe("插件接线", () => {
   test("注册三种 hook 并订阅公开事件，cleanup 时 abort 并释放全部注册", async () => {
@@ -59,6 +60,43 @@ describe("插件接线", () => {
     await cleanup();
     expect(capturedSignal?.aborted).toBe(true);
     expect(disposed).toBe(3);
+  });
+
+  test("顺序检查忽略内建插件，后面仍有普通插件时保留告警", async () => {
+    const events: LogEvent[] = [];
+    const logger = {
+      async write(event: LogEvent): Promise<void> {
+        events.push(event);
+      },
+    };
+    const contextWith = (data: unknown[]) => ({
+      plugin: {
+        async list() {
+          return { data };
+        },
+      },
+    });
+
+    await inspectPluginOrder(
+      contextWith([
+        { id: "opencode-cache-guard", source: { type: "local" } },
+        { id: "opencode.config.instruction", source: { type: "builtin" } },
+        { id: "opencode.config.agent", source: { type: "builtin" } },
+      ]),
+      logger,
+    );
+    expect(events).toEqual([]);
+
+    await inspectPluginOrder(
+      contextWith([
+        { id: "opencode-cache-guard", source: { type: "local" } },
+        { id: "opencode.config.instruction", source: { type: "builtin" } },
+        { id: "another-plugin", source: { type: "package" } },
+      ]),
+      logger,
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "warning", code: "plugin-order", index: 0, total: 2 });
   });
 
   test("事件订阅不可用时仍能注册 hook 并正常 cleanup", async () => {

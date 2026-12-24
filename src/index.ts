@@ -32,7 +32,7 @@ interface PluginListContext {
  * - 注册 context/compaction/generate 三种 hook（title 不注册），共用单主链状态；
  * - 另订阅 step/compaction 公开事件做 usage 记录与 compaction 生命周期绑定，
  *   事件订阅失败只降级为日志错误，不影响 hook 工作；
- * - 通过 ctx.plugin.list() 尽力检查自己是否位于末尾，不满足时写 warning 事件；
+ * - 通过 ctx.plugin.list() 尽力检查自己是否位于非内建插件末尾，不满足时写 warning 事件；
  * - setup 返回 cleanup，卸载时 abort 事件订阅并释放全部 hook 注册。
  */
 export default Plugin.define({
@@ -164,7 +164,7 @@ async function warnIfNotLast(ctx: PluginListContext, logger: Logger): Promise<vo
   }
 }
 
-async function inspectPluginOrder(ctx: PluginListContext, logger: Logger): Promise<void> {
+export async function inspectPluginOrder(ctx: PluginListContext, logger: Logger): Promise<void> {
   let result: unknown;
   try {
     result = await ctx.plugin.list();
@@ -173,7 +173,8 @@ async function inspectPluginOrder(ctx: PluginListContext, logger: Logger): Promi
     return;
   }
 
-  const data = pluginListData(result);
+  // 内建插件的相对位置不受用户配置控制，不参与顺序告警；缺少 source 的旧形状仍按普通插件处理。
+  const data = pluginListData(result)?.filter((entry) => !isBuiltinPlugin(entry));
   if (!data || data.length === 0) return;
 
   let index = -1;
@@ -196,6 +197,12 @@ async function inspectPluginOrder(ctx: PluginListContext, logger: Logger): Promi
     message:
       "本插件未排在 plugins 数组末尾，可能看不到其他插件对 system/messages 的最终修改；请把 opencode-cache-guard 放到末尾。",
   });
+}
+
+function isBuiltinPlugin(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const source = (entry as { source?: unknown }).source;
+  return Boolean(source && typeof source === "object" && (source as { type?: unknown }).type === "builtin");
 }
 
 function pluginListData(result: unknown): unknown[] | undefined {

@@ -6,7 +6,7 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/index.ts` | `Plugin.define`；仅注册 `context`/`compaction`/`generate` 三种 hook；只订阅四类终止公开事件做 usage 与 compaction 生命周期；`ctx.plugin.list()` 顺序检查；cleanup abort 订阅并释放全部注册 |
+| `src/index.ts` | `Plugin.define`；仅注册 `context`/`compaction`/`generate` 三种 hook；只订阅四类终止公开事件做 usage 与 compaction 生命周期；`ctx.plugin.list()` 顺序检查（忽略 builtin）；cleanup abort 订阅并释放全部注册 |
 | `dist/index.js` | `bun run build` 生成的运行时入口（`package.json` 的 `exports["."]` 指向它），已 gitignore、不提交；`@opencode/plugin` 保持 external、由宿主在运行时解析；改 `src/` 后必须重新 build 才更新它（见「验证命令」） |
 | `src/guard.ts` | 纯逻辑核心：system/message 规范化与哈希、追加性比对与字节估算、单主链判定（`violation`/`chain-edge`/`transition`/`model-switch`）、`memory_context` 修复判定、mem/phase 独立提交（组合快照预构造）、公开事件处理入口 |
 | `src/phase.ts` | phase reminder donor、逐消息/逐 part 精确前缀比对、compaction 恢复计划、generate 只读诊断 |
@@ -41,7 +41,7 @@ bun run build
 
 - **标识符一律 ASCII 英文**（变量、函数、类型、字段、包名、模块名）；文档、注释、日志文本、测试标题使用简体中文。
 - **无配置开关**：不读取 `ctx.options`，不新增环境变量或配置项；所有行为固定启用。
-- **本插件必须排在 opencode `plugins` 数组末尾**：hook 按注册顺序执行，只有最后注册才能看到其他插件对 `system`/`messages` 的最终修改。顺序检查只是尽力提示，失败必须静默跳过。
+- **本插件必须排在 opencode `plugins` 数组末尾**：hook 按注册顺序执行，只有最后注册才能看到其他普通插件对 `system`/`messages` 的最终修改。顺序检查忽略 `source.type === "builtin"` 的内建插件（其相对位置不受用户配置控制），只对后面仍有普通插件的情况尽力提示，失败必须静默跳过。
 - **hook 与事件回调绝不能抛错**：`guard.handle`/`handlePublicEvent` 全程 try/catch，内部错误写 `error`（scope 为 `hook`/`event`/`setup`/`event-subscription`）后原样放行。logger 的 `write` 永不 reject，写入失败只 `console.error`。
 - **范围控制**：插件只读写 `event.system`（mem 修复）与出站 `event.messages`（phase 恢复/提示），只读检测预置 `result`，订阅公开事件（只读），写自身内存状态与日志目录；不解析 HTTP、不做轮询/回扫、不修改仓库外其他文件。测试只使用系统临时目录。
 
