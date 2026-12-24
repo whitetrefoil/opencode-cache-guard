@@ -8,13 +8,13 @@
 | --- | --- |
 | `src/index.ts` | `Plugin.define`；仅注册 `context`/`compaction`/`generate` 三种 hook；只订阅四类终止公开事件做 usage 与 compaction 生命周期；`ctx.plugin.list()` 顺序检查（忽略 builtin）；cleanup abort 订阅并释放全部注册 |
 | `dist/index.js` | `bun run build` 生成的运行时入口（`package.json` 的 `exports["."]` 指向它），已 gitignore、不提交；`@opencode/plugin` 保持 external、由宿主在运行时解析；改 `src/` 后必须重新 build 才更新它（见「验证命令」） |
-| `src/guard.ts` | 纯逻辑核心：system/message 规范化与哈希、追加性比对与字节估算、单主链判定（`violation`/`chain-edge`/`transition`/`model-switch`）、`memory_context` 修复判定、mem/phase 独立提交（组合快照预构造）、公开事件处理入口 |
+| `src/guard.ts` | 纯逻辑核心：system/message 规范化与哈希、追加性比对与字节估算、单主链判定（`violation`/`chain-edge`/`transition`/`model-switch`）、`memory_context` 修复判定、mem/phase 独立提交（组合快照预构造）、Live Compact 预置结果的明确识别与 native phase 单次提交、公开事件处理入口 |
 | `src/phase.ts` | phase reminder donor、逐消息/逐 part 精确前缀比对、compaction 恢复计划、generate 只读诊断 |
 | `src/usage.ts` | 四类终止公开事件防御式解析、primary 恒 `null` 序号与终止去重、`tokens` 五项解析、compaction 未结算计数与整批粘滞歧义结算 |
 | `src/hash.ts` | sha256、稳定序列化、safeString 等共享工具 |
 | `src/state.ts` | 每 session 状态与 LRU（默认 32）：`lastContext`/`lastContextSeq`/`requestSeq`/`lastContextWithMemory`/`phaseDonor`/`pendingCompaction`/`unsettledCompactionCount`/`pendingTransition`、已终止 step 与公开事件去重集合（无 step 候选/绑定字段） |
 | `src/log.ts` | JSONL logger、目录创建、写入串行化、console 单行摘要（含 `chain-edge`/`transition`/`model-switch`/`usage` 摘要分支） |
-| `src/types.ts` | 与 opencode 事件结构兼容的本地结构类型；`RequestKind` 仅三种 hook，`GuardEventLike.result` 为预置 compaction 结果的只读检测位 |
+| `src/types.ts` | 与 opencode 事件结构兼容的本地结构类型；`RequestKind` 仅三种 hook，`GuardEventLike.result` 为预置 compaction 结果的检测位；普通预置结果只读，仅明确识别的 Live Compact 结果允许对 `native.messages` 单次赋值 |
 | `test/*.test.ts` | `bun test` 单元测试，标题用简体中文；`main-chain.test.ts` 覆盖单主链旁路、转换状态机与合成公开事件 usage |
 | `test/helpers.ts` | 测试夹具：内存 logger、合成 system/message |
 
@@ -31,7 +31,7 @@ bun run build
 - 提交前必须同时通过 `bun test` 与 `bunx tsc --noEmit`。
 - **开发过程中不能用 `bun run build` 做验证**：根 `package.json` 的 `exports` 指向 `dist/index.js`，而本机全局配置按本地路径直接加载本仓库，build 会立即替换当前 OpenCode 运行实例加载的 `dist`（重启/重载后即生效），属于有副作用的运行时变更，不是无副作用的验证手段。日常开发/回归只跑 `bun test` 与 `bunx tsc --noEmit`；只有明确要更新运行版本时才执行 `bun run build`。`dist/` 已 gitignore、不提交。
 - phase reminder 单测只验证消息形状、匹配/跳过与快照隔离，**不证明 provider 缓存命中**；实际收益需以 `cache_read`/`cache_write` 与 checkpoint 观测。
-- usage/转换单测使用合成公开事件，只证明本仓库解析、去重与状态机，**不证明**真实宿主事件顺序、abort 行为或预置 `result` 可见性（见「运行时未知」）。
+- usage/转换单测使用合成公开事件，只证明本仓库解析、去重与状态机，**不证明**真实宿主事件顺序、abort 行为或预置 `result` 可见性（见「运行时未知」）。Live Compact 预置 native 单测同理只用合成结果证明识别、判定、赋值与日志，**不证明**真实宿主中 `native.messages` 可写或被原样采用。
 - 依赖版本固定：`@opencode/plugin@2.5.0`；devDependencies 使用近期稳定的 TypeScript 与 `@types/bun`。
 - 提交信息使用简体中文；`bun.lock` 必须提交。
 
@@ -43,7 +43,7 @@ bun run build
 - **无配置开关**：不读取 `ctx.options`，不新增环境变量或配置项；所有行为固定启用。
 - **本插件必须排在 opencode `plugins` 数组末尾**：hook 按注册顺序执行，只有最后注册才能看到其他普通插件对 `system`/`messages` 的最终修改。顺序检查忽略 `source.type === "builtin"` 的内建插件（其相对位置不受用户配置控制），只对后面仍有普通插件的情况尽力提示，失败必须静默跳过。
 - **hook 与事件回调绝不能抛错**：`guard.handle`/`handlePublicEvent` 全程 try/catch，内部错误写 `error`（scope 为 `hook`/`event`/`setup`/`event-subscription`）后原样放行。logger 的 `write` 永不 reject，写入失败只 `console.error`。
-- **范围控制**：插件只读写 `event.system`（mem 修复）与出站 `event.messages`（phase 恢复/提示），只读检测预置 `result`，订阅公开事件（只读），写自身内存状态与日志目录；不解析 HTTP、不做轮询/回扫、不修改仓库外其他文件。测试只使用系统临时目录。
+- **范围控制**：插件只读写 `event.system`（mem 修复）与出站 `event.messages`（phase 恢复/提示），只读检测预置 `result`；唯一例外是能明确识别为 Live Compact 的预置结果，只对 `native.messages` 单次赋 phase 恢复后的历史（见「预置结果」一节，不改 `event.messages`、不替换 `result` 本身）。订阅公开事件（只读），写自身内存状态与日志目录；不解析 HTTP、不做轮询/回扫、不修改仓库外其他文件。测试只使用系统临时目录。
 
 ### 单主链与 hook
 
@@ -67,7 +67,7 @@ bun run build
 - **终止结算按计数与整批粘滞歧义**：同一批次内一旦出现多个未结算尝试，最近尝试的 `ambiguous` 置真并整批粘滞，计数递减不恢复 `false`。无未结算尝试时不结算、不置转换（usage `requestSeq: null`）；多于一个未结算时只递减计数，usage `requestSeq: null`、不置转换；恰一个未结算时结算最近尝试——**最终只有 `pendingCompaction` 存在、`ambiguous: false` 且 `prevSeq` 仍匹配当前 `lastContextSeq`（无基线为 0）时才回填 usage `requestSeq`，且仅 `ended` 置 `pendingTransition`**。歧义整批最终同样 `seq: null`、不置转换；计数归零后下一批新尝试重新判定、可恢复。前驱已被超过的旧尝试只结算不豁免。不同事件 `id` 的重复真实终止与另一次尝试的真实终止无法区分归属，可能误递减/误结算，此为剩余限制；相同事件 `id` 重复投递整条去重。
 - **转换消费不可泄漏**：`context` 处理开始即把当前 `pendingTransition` 从 session 摘除（匹配者用本地变量判定，不匹配者作废），后续快照构造等任何步骤抛错时标记已作废，不得留给下一条 `context`；已提交 `context` 时再次幂等清除。无主链前驱时不得为首条 `context` 写 `transition`；`generate` 不得消费或清除标记。
 - `transition` 吸收预期历史替换：模型同时切换时同边写 `transition` + `model-switch`，跨模型 `system` 差异不写 `violation`；同模型独立 `systemChanged` 时仍写 `transition: true` 的 `violation`，不得吞掉。
-- **预置结果**：`kind === "compaction" && event.result !== undefined` 时跳过 mem 检查/修复、phase 计划、快照与一切主链判定（不记修复诊断、`violation`、`model-switch`），只登记尝试；转换仍只由 ended/failed 决定。该字段只读检测，不得修改。
+- **预置结果**：`kind === "compaction" && event.result !== undefined` 时不做 mem 检查/修复、快照与一切主链判定（不记 `violation`、`model-switch`），只登记尝试；转换仍只由 ended/failed 决定。普通预置结果完全只读，并不记修复诊断。唯一例外：能按 Live Compact 源码实际产物明确识别时——`result.metadata.liveCompact` 为 `replacement-noop`/`replacement-v1`、`keepID === null`、`liveCompactInputID` 为非空字符串且 `native.messages` 为数组（字段只按自有可枚举数据属性读取，读取失败/畸形即不识别）——才对 `native.messages` 运行既有 `planPhaseCompaction`（同一 donor/窄回退），成功时去掉计划末尾的一次性提示后把恢复历史以新数组单次赋给捕获的 `native.messages`，不改 `event.messages` 或任何原消息对象、不替换 `result` 或其其他字段；记 phase `fix` 且 `hintAppended: false`。无 donor/已有 reminder/历史不匹配记既有 `fix-skipped`；提交失败记 `history-mismatch`/`commit-failed` 且不改原数组。识别与提交失败不得抛错冒泡。
 
 ### mem 修复（保留既有约束）
 
@@ -84,8 +84,8 @@ bun run build
 - **每次 `context` 最早同步阶段先清空旧 donor**，仅成功确认新合法唯一 donor 后才赋值；`absent`/`ambiguous`/形状异常/无法精确编码值一律保持失效，后续抛错或交错不得留下旧 donor。`compaction`/`generate` 不建立、更新或清空 donor。
 - **识别严格**：`type === "text"`、`synthetic === true`、`metadata["oh-my-opencode-slim.phaseReminder"] === true`；宿主必须是 user、content 为 part 数组且至少有一个非 reminder part。
 - **指纹**：在 role 与逐 part 内容外精确包含稳定消息 ID、消息级 `native` 与 `providerMetadata`；不得影响通用 `violation`/mem 哈希。字段与出站重建只使用自有可枚举数据属性，保留原消息原型并用 `Object.defineProperty` 复制键（含 `__proto__`），禁止 `{}` + 赋值触发继承 setter；getter、空洞、稀疏数组、额外数组属性等保守跳过。Date/Map/Set/函数/symbol/循环引用及 ArrayBuffer/SharedArrayBuffer/TypedArray/DataView 等二进制媒体统一不支持、禁止退化为 `{}` 或 base64 编码；共享 `hash.ts` 语义保持不变。
-- **恢复单属性提交**：基于判定阶段同一稳定快照本地构造完整下一 `messages` 数组，最后由 guard 对 `event.messages` 单次赋值，禁止重新读取 `event.messages` 判定。赋值失败记 `fix-skipped(history-mismatch, firstMismatchReason: "commit-failed")`，评估按实际已提交组合选预构造快照（mem 已提交用未恢复候选，未提交用两者皆未提交的候选）；phase 失败不得回滚已成功的 mem，反之亦然，禁止宣称跨属性整体原子。`MessageLike.content` 保持 readonly；只替换原宿主消息 + 末尾追加固定独立 user 提示 `{ role: "user", content: [{ type: "text", text }] }`，不附加额外 metadata、不并入既有消息。
-- **出站隔离**：恢复的 reminder 与提示不得进入已提交的 `lastContext` 快照、`lastContextWithMemory` 或 `phaseDonor`；`compaction` 的恢复候选快照只用于当次残余评估，不落主链。
+- **恢复单属性提交**：基于判定阶段同一稳定快照本地构造完整下一 `messages` 数组，最后由 guard 对 `event.messages` 单次赋值，禁止重新读取 `event.messages` 判定。赋值失败记 `fix-skipped(history-mismatch, firstMismatchReason: "commit-failed")`，评估按实际已提交组合选预构造快照（mem 已提交用未恢复候选，未提交用两者皆未提交的候选）；phase 失败不得回滚已成功的 mem，反之亦然，禁止宣称跨属性整体原子。`MessageLike.content` 保持 readonly；只替换原宿主消息 + 末尾追加固定独立 user 提示 `{ role: "user", content: [{ type: "text", text }] }`，不附加额外 metadata、不并入既有消息。Live Compact 预置例外同为单属性提交，但目标是捕获的 `native.messages`：去掉计划末尾提示后以新数组赋值，不改 `event.messages`/原消息对象，失败同样记 `commit-failed`（见「预置结果」）。
+- **出站隔离**：恢复的 reminder 与提示不得进入已提交的 `lastContext` 快照、`lastContextWithMemory` 或 `phaseDonor`；`compaction` 的恢复候选快照只用于当次残余评估，不落主链。Live Compact 预置例外下，恢复后的历史（无提示）进入 `native.messages` 持久化视图是其目的，但仍不得进入上述快照/参照/donor；提示在该路径一律不落盘。
 - **ephemeral 窄例外**：仅整份 donor 均为 part 数组形态、仅 donor 记录精确位置在 compaction 对应位置保持同一 `{ type: "ephemeral" }` 或完全无 cache 时容忍；strip 后索引单独计算（marker 与 reminder 同宿主且在其后才减一；marker 在 reminder 自身不建对应位置）；其他 cache 位置/类型、其他字段变化在宿主本身或其之前历史仍 `history-mismatch`（该容忍结果计入 `commonMessageCount`，参与窄回退阈值判定）。禁止全局忽略 cache，禁止为既有消息补写 cache hint；恢复 part 按 donor 深拷贝原样插回。
 - **`generate` 只读诊断**：phase 部分不得修改 event（mem 出站修复除外）；仅当存在主链前驱且状态变化时写 `phase-diagnostic`（`no-donor`/`reminder-present`/`reminder-missing-with-matching-prefix`/`history-mismatch`），只记计数/索引，不记正文；状态经 `lastPhaseDiagnostic` 去重。该诊断仍按完整匹配口径判定，不采用 compaction 窄回退。
 
@@ -97,7 +97,7 @@ bun run build
 - **`usage` 字段冻结**：`{ type: "usage", sessionID, kind, source, assistantMessageID, finish, requestSeq, tokensState, tokens }`。step 来源 `kind: "primary"`、`assistantMessageID` 取数据字符串、`finish` 取字符串或 `null`；compaction 来源 `kind: "compaction"`、`assistantMessageID` 与 `finish` 恒 `null`。禁止写入 `cost`、错误正文、提示词/响应正文、`native`/`providerMetadata`、agent 或模型对象。
 - **primary 不绑定序号**：step 终止事件缺少非空 `assistantMessageID` 时不记；重复终止按 `assistantMessageID` 去重只记一条。`usage.requestSeq` 对 primary **恒为 `null`**，不建立任何候选、绑定表或 started 状态；准确的 `assistantMessageID` 原样保留，供 `ocstats` 等外部按 ID 精确 join。compaction usage 的 `requestSeq` 只按未结算计数与整批粘滞歧义的结算规则填写（见生命周期），禁止按事件顺序猜测回填。
 - **去重上限**：公开事件 `id`（每 session）集合与已终止 `assistantMessageID` 集合上限均为 256，按插入顺序淘汰最旧；重复 `id` 整条忽略（含生命周期效果），无 `id` 不去重。畸形事件、缺 `sessionID`、step 缺 `assistantMessageID` 静默忽略，抛错访问器按缺失处理，绝不冒泡。
-- **运行时未知（不得写成已验证）**：真实宿主 `ctx.event.subscribe` 可用性与四类终止事件的真实形状、abort 时发 failed/ended 的行为、预置 `compaction.result` 可见性均尚未实测。文档与结论只能引用单测证据层级（合成终止事件），live 验证前不得宣称 compaction 终止必然回填 `seq` 或置转换。
+- **运行时未知（不得写成已验证）**：真实宿主 `ctx.event.subscribe` 可用性与四类终止事件的真实形状、abort 时发 failed/ended 的行为、一般预置 `compaction.result` 可见性均尚未实测；Live Compact 预置结果的识别字段与本次 `native.messages` 提交方式按其本机源码与合成单测验证，只证明本仓库的识别/判定/赋值/日志，不证明真实宿主中 `native.messages` 属性可写或后续原样采用恢复数组。文档与结论只能引用单测证据层级（合成终止事件），live 验证前不得宣称 compaction 终止必然回填 `seq` 或置转换。
 
 ### 日志
 
@@ -131,6 +131,7 @@ bun run build
   - `dist/server/index.js` 约 5880-5886 行：context 路径在发现 phase/council/backgroundJobBoard tagged part 后，对最后一个非 volatile、content 非空消息的末 part，若 `cache === undefined` 则设置 `cache: { type: "ephemeral" }`；该标记是 request-scoped，本插件窄例外只针对此精确形状。
   - `dist/server/index.js` 约 5960-5984 行的 v2 compaction bridge 只遍历 `event.messages` 的 `content` 过滤 tagged part（phase reminder、council inject、goal pointer）；若消息只剩空 parts 会删除整条消息；不补写 ephemeral 标记。
   - `generate`（warming）路径不注入、也不 strip phase reminder；本插件在 generate 上只做只读 phase 诊断（messages 不改），mem 出站修复仍可改 system。
+- `opencode-live-compact`（本机同工作区，只读参考）`src/hooks/replacement.ts`：其 compaction hook 无论 noop 全量回放还是真实 replacement 都在 `event.result` 预置结果，`metadata` 含 `keepID: null` 与计划 id，`liveCompact` 分别为 `replacement-noop`、`replacement-v1`，且 `native.messages` 为最终持久化/后续请求使用的消息视图；本插件只按此明确形态识别并单次赋值 `native.messages`（见「预置结果」）。
 - 失败案例：`/Users/zhangxiao/Downloads/compaction_debug_2.md`（只读）。结构为「核心指令 part + memory_context part + 尾段 part」；warm/compaction 请求只剩核心指令。
 - compaction hook 执行时 summary prompt 尚未追加（已知宿主行为，本插件快照天然缺该条）；OpenCode v2.5.1 中 compaction hook 对 `messages` 的修改只影响 outgoing summary call，不写回持久历史，上游预置 `result` 时则无实际出站请求（预置形态的 live 可见性未实测）。
 - 实测（2026-12-09 历史记录）：相邻 context 请求间 tool part 状态过渡会产生预期内 violation；「包含两个标签」识别曾误判 AGENTS.md 引用的模板文本，现改为「整段即块」并有回归测试。
@@ -147,7 +148,7 @@ bun run build
 - `memory-changed`：`reason: "text" | "index"`、`prevIndex`、`currIndex`，及按 reason 不同的长度/摘录字段。
 - `fix`：
   - mem：`rule: "memory-context-restore"`、`kind`、`index`、`memTextLength`、`shape`；
-  - phase：`rule: "phase-reminder-restore"`、`kind: "compaction"`、`index`（消息索引）、`partIndex`、`messageCount`、`reminderTextLength`、`hintAppended`。
+  - phase：`rule: "phase-reminder-restore"`、`kind: "compaction"`、`index`（消息索引）、`partIndex`、`messageCount`、`reminderTextLength`、`hintAppended`（普通 compaction 为 `true`；Live Compact 预置 native 恢复不持久化提示，为 `false`，是该路径成功的唯一日志区分，无新字段）。
 - `fix-skipped`：
   - mem reason：`no-baseline` / `system-mismatch` / `multiple-memory-parts` / `ambiguous-baseline` / `commit-failed`（附 `index`、`shape`）；
   - phase reason：`no-donor` / `reminder-present` / `history-mismatch`（含 `commit-failed` 首异原因）；附 `messageCount`、`taggedPartCount`、donor 索引与 `commonMessageCount`/`truncated` 等计数指标；`history-mismatch` 另含 `firstMismatchMessageIndex`、`firstMismatchPartIndex`、`firstMismatchReason`（枚举见 README 事件表），只记索引与类别，不记正文。
