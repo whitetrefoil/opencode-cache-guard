@@ -23,11 +23,12 @@
 
 ## 安装与注册
 
-1. 在本仓库安装依赖（插件运行所需依赖固定为 `@opencode/plugin@2.5.0`）：
+1. 在本仓库安装依赖并构建运行时入口（插件运行所需依赖固定为 `@opencode/plugin@2.5.0`；根 `package.json` 的 `exports` 指向构建产物 `dist/index.js`，不 build 则插件无入口可加载）：
 
    ```bash
    cd /path/to/opencode-cache-guard
    bun install
+   bun run build
    ```
 
 2. 编辑全局配置 `~/.config/opencode/opencode.json`，把本仓库的**绝对路径**放到 `plugins` 数组的**末尾**：
@@ -186,7 +187,11 @@
 bun install
 bun test
 bunx tsc --noEmit
+# 仅在明确要更新当前运行实例所加载的版本时才执行：
+bun run build
 ```
+
+> 注意：`bun run build` 不是无副作用验证——它会把 `src/` 打包到 `dist/index.js`，而本仓库按本地路径加载时 OpenCode 实际运行的就是 `dist`（根 `package.json` 的 `exports` 指向它）。开发、回归需要验证时用 `bun test` 与 `bunx tsc --noEmit`，不要用 build 代替；`dist/` 已 gitignore、不提交，改完源码要更新运行版本时先 build 再重启/重载 OpenCode。
 
 - `src/index.ts`：opencode 插件接线（四种 hook、顺序检查、cleanup）。
 - `src/guard.ts`：规范化、快照、追加性比对、mem 修复判定与执行、phase 逻辑接线。

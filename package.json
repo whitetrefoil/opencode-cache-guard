@@ -4,12 +4,13 @@
   "description": "OpenCode v2 插件：监控提示词前缀缓存是否只追加，并修复丢失的 memory_context 与 phase reminder。",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./dist/index.js"
   },
   "files": [
-    "src"
+    "dist"
   ],
   "scripts": {
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target bun --format esm --external @opencode/plugin",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

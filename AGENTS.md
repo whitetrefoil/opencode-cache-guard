@@ -7,6 +7,7 @@
 | 路径 | 职责 |
 | --- | --- |
 | `src/index.ts` | `Plugin.define`；注册 `context`/`compaction`/`generate`/`title` 四种 hook；`ctx.plugin.list()` 顺序检查；cleanup 释放全部注册 |
+| `dist/index.js` | `bun run build` 生成的运行时入口（`package.json` 的 `exports["."]` 指向它），已 gitignore、不提交；`@opencode/plugin` 保持 external、由宿主在运行时解析；改 `src/` 后必须重新 build 才更新它（见「验证命令」） |
 | `src/guard.ts` | 纯逻辑核心：system/message 规范化、哈希、追加性比对、`memory_context` 修复判定与执行、phase 逻辑接线 |
 | `src/phase.ts` | phase reminder donor、逐消息/逐 part 精确前缀比对、compaction 恢复计划、generate 只读诊断 |
 | `src/hash.ts` | sha256、稳定序列化、safeString 等共享工具 |
@@ -22,9 +23,12 @@
 bun install
 bun test
 bunx tsc --noEmit
+# 仅在明确要更新运行时版本 / 安装时才执行（会更新当前 OpenCode 实际加载的 dist）：
+bun run build
 ```
 
 - 提交前必须同时通过 `bun test` 与 `bunx tsc --noEmit`。
+- **开发过程中不能用 `bun run build` 做验证**：根 `package.json` 的 `exports` 指向 `dist/index.js`，而本机全局配置按本地路径直接加载本仓库，build 会立即替换当前 OpenCode 运行实例加载的 `dist`（重启/重载后即生效），属于有副作用的运行时变更，不是无副作用的验证手段。日常开发/回归只跑 `bun test` 与 `bunx tsc --noEmit`；只有明确要更新运行版本时才执行 `bun run build`。`dist/` 已 gitignore、不提交。
 - phase reminder 单测只验证消息形状、匹配/跳过与快照隔离，**不证明 provider 缓存命中**；实际收益需以 `cache_read`/`cache_write` 与 checkpoint 观测。
 - 依赖版本固定：`@opencode/plugin@2.5.0`；devDependencies 使用近期稳定的 TypeScript 与 `@types/bun`。
 - 提交信息使用简体中文；`bun.lock` 必须提交。
