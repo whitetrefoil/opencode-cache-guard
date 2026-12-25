@@ -126,12 +126,12 @@ function processRequest(
   const previous = session.lastContext;
   const predecessorSeq = session.lastContextSeq ?? 0;
   const baseline = session.lastContextWithMemory;
-  // 上游已预置 compaction 结果时本次没有真实模型请求：不做 mem 修复与主链判定，
-  // 历史转换仍由 ended/failed 决定。唯一例外是能明确识别的 Live Compact 预置结果：
-  // 只对它的 native.messages 运行既有 phase 恢复计划并单次提交恢复结果（见下方），
-  // 仍不建快照、不报 violation/model-switch；不能识别的预置结果保持完全只读。
+  // 上游已预置 compaction 结果时本次没有真实模型请求：不做 mem/phase 修复与主链判定，
+  // 历史转换仍由 ended/failed 决定。所有预置结果（含 Live Compact）一律完全只读：
+  // synthetic phase reminder 是请求级瞬态内容，不得写入将被持久化的
+  // native.messages；宿主/omo-slim 会在下一正常请求前重新注入恰一个 reminder，
+  // 若在此持久化，下次重新注入就会累积并在消息 0 提前截断缓存前缀。
   const presetCompactionResult = kind === "compaction" && event.result !== undefined;
-  const liveCompactNative = presetCompactionResult ? readLiveCompactNative(event.result) : undefined;
   // 本次请求的内部序号先只预留，状态提交成功时才写入计数器，避免失败请求留下空洞。
   const seq = (session.requestSeq ?? 0) + 1;
   // compaction 成功后等待消费的转换标记必须仍绑定当前主链前驱才有效。
@@ -154,8 +154,7 @@ function processRequest(
   const memIndexes = presetCompactionResult ? [] : findMemoryPartIndexes(system);
 
   if (presetCompactionResult) {
-    // 预置结果跳过真实请求：mem 不检查、不修复。phase 仅在识别到 Live Compact
-    // native 时于下方另行判定，其余预置结果不产生任何修复诊断。
+    // 预置结果跳过真实请求：mem 不检查、不修复，phase 也不判定、不记修复诊断。
   } else if (memIndexes.length === 0) {
     if (baseline) {
       const plan = planMemoryRestore(system, baseline);
@@ -261,16 +260,11 @@ function processRequest(
   // 不会造成前缀破坏，且临时提示不进入主链快照（compaction 本就不提交主链）。
   // mem 与 phase 的出站赋值独立提交、互不回滚：哪一项成功就按哪一项的实际出站评估，
   // 由下方预先备好各组合快照（全部从本地已知候选构造，不重新读取 event.system/messages）。
-  // 普通 compaction 对出站 messages 判定；Live Compact 预置结果没有真实出站请求，
-  // 改为对将被持久化的 native.messages 判定（同一 donor、同一窄回退语义）。
-  // 非 Live Compact 的预置结果不运行计划，保持完全只读且不记修复诊断。
+  // 预置结果没有真实出站请求、其历史将被宿主持久化，故不运行恢复计划：
+  // reminder 不得持久化（见上方说明），预置路径保持完全只读且不记修复诊断。
   const plan =
-    previous && kind === "compaction"
-      ? presetCompactionResult
-        ? liveCompactNative
-          ? planPhaseCompaction(liveCompactNative.messages, session.phaseDonor)
-          : undefined
-        : planPhaseCompaction(messages, session.phaseDonor)
+    previous && kind === "compaction" && !presetCompactionResult
+      ? planPhaseCompaction(messages, session.phaseDonor)
       : undefined;
   const phaseRestore = plan?.kind === "restore" ? plan : undefined;
 
@@ -360,49 +354,8 @@ function processRequest(
         current = memApplied ? (noPhaseCurrent ?? current) : (neitherCurrent ?? noPhaseCurrent ?? current);
       }
     }
-  } else if (liveCompactNative && plan) {
-    // Live Compact 预置结果的唯一提交：把恢复后的历史单次赋给 native.messages。
-    // 不改 event.messages、不修改原消息对象（恢复计划已构造新宿主对象与新数组），
-    // 也不触碰 result 的其他字段。成功与跳过沿用普通 phase 的 fix/fix-skipped 语义；
-    // 一次性提示只服务真实 summary 出站请求，预置结果没有该请求且 native 将被持久化，
-    // 故提交时去掉计划末尾的提示并记 hintAppended: false。
-    if (plan.kind === "skip") {
-      logs.push({
-        type: "fix-skipped",
-        rule: PHASE_RULE,
-        sessionID,
-        kind,
-        reason: plan.reason,
-        ...plan.details,
-      });
-    } else if (applyLiveCompactNativeRestore(liveCompactNative.native, plan)) {
-      logs.push({
-        type: "fix",
-        rule: PHASE_RULE,
-        sessionID,
-        kind,
-        index: plan.messageIndex,
-        partIndex: plan.partIndex,
-        messageCount: plan.messageCount,
-        reminderTextLength: reminderTextLength(plan.part),
-        hintAppended: false,
-      });
-    } else {
-      logs.push({
-        type: "fix-skipped",
-        rule: PHASE_RULE,
-        sessionID,
-        kind: "compaction",
-        reason: "history-mismatch",
-        messageCount: plan.messageCount,
-        taggedPartCount: 0,
-        hostShapeOk: false,
-        firstMismatchMessageIndex: null,
-        firstMismatchPartIndex: null,
-        firstMismatchReason: "commit-failed",
-      });
-    }
   }
+  // 预置结果在此不做任何出站赋值（含 native.messages），也不记 phase 修复诊断。
 
   // violation 表示安全修复后实际出站请求仍存在的非追加主链变化；
   // 修复前的问题只看 fix 诊断，完全修复后不虚报残余 violation。
@@ -591,73 +544,6 @@ function violationLog(
     messages: diff.messages,
     fixed,
   };
-}
-
-/**
- * Live Compact 预置结果的识别结果：native 容器与判定时的消息数组。
- * 只在同一条 hook 的同步处理内使用，提交时对捕获的 native 做单次赋值；
- * 不重新读取 event.result，避免判定与提交读到不同对象。
- */
-interface LiveCompactNative {
-  readonly native: Record<string, unknown>;
-  readonly messages: MessageLike[];
-}
-
-/** Live Compact 实际写入的两种标记：noop 全量回放与真实 replacement（见其 replacement.ts）。 */
-const LIVE_COMPACT_MARKERS = new Set(["replacement-noop", "replacement-v1"]);
-
-/** 读取自有可枚举数据属性；访问器、不可枚举属性或非对象容器一律失败（不触发 getter）。 */
-function readOwnDataValue(
-  record: unknown,
-  key: string,
-): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
-  if (record === null || typeof record !== "object" || Array.isArray(record)) return { ok: false };
-  const descriptor = Object.getOwnPropertyDescriptor(record, key);
-  if (!descriptor?.enumerable || !("value" in descriptor)) return { ok: false };
-  return { ok: true, value: descriptor.value };
-}
-
-/**
- * 判定预置结果是否可明确识别为 Live Compact 的 native 结果。条件全部按其源码实际产物：
- * metadata.liveCompact 为 noop/replacement 标记、keepID 为 null、liveCompactInputID 为非空
- * 字符串，且 native.messages 为数组。任一条件不符、形状畸形或读取抛错都按普通预置结果
- * 处理（完全只读），本函数绝不抛出。消息数组的内部形状仍由 planPhaseCompaction 严格判定。
- */
-function readLiveCompactNative(result: unknown): LiveCompactNative | undefined {
-  try {
-    const metadata = readOwnDataValue(result, "metadata");
-    const native = readOwnDataValue(result, "native");
-    if (!metadata.ok || !native.ok) return undefined;
-    const marker = readOwnDataValue(metadata.value, "liveCompact");
-    const keepID = readOwnDataValue(metadata.value, "keepID");
-    const inputID = readOwnDataValue(metadata.value, "liveCompactInputID");
-    if (!marker.ok || typeof marker.value !== "string" || !LIVE_COMPACT_MARKERS.has(marker.value)) return undefined;
-    if (!keepID.ok || keepID.value !== null) return undefined;
-    if (!inputID.ok || typeof inputID.value !== "string" || inputID.value.length === 0) return undefined;
-    if (native.value === null || typeof native.value !== "object" || Array.isArray(native.value)) return undefined;
-    const messages = readOwnDataValue(native.value, "messages");
-    if (!messages.ok || !Array.isArray(messages.value)) return undefined;
-    return { native: native.value as Record<string, unknown>, messages: messages.value as MessageLike[] };
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * 把恢复后的历史提交到 Live Compact 的 native：计划数组末尾是普通 compaction 专属的一次性
- * 提示，预置结果没有 summary 出站请求，故去掉末尾提示后以新数组单次赋值。slice 产生新数组，
- * 不修改判定时的 native 数组，也不修改任何原消息对象；赋值失败由调用方记 commit-failed。
- */
-function applyLiveCompactNativeRestore(
-  native: Record<string, unknown>,
-  plan: Extract<PhaseCompactionPlan, { kind: "restore" }>,
-): boolean {
-  try {
-    native.messages = plan.messages.slice(0, -1);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**

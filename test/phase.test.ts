@@ -1932,8 +1932,9 @@ describe("reminder part 识别与固定提示", () => {
   });
 });
 
-describe("Live Compact 预置结果 phase 恢复", () => {
-  /** 按 Live Compact 源码实际产物构造预置结果：noop 与 replacement 共用同一 native 形状。 */
+describe("Live Compact 预置结果完全只读", () => {
+  /** 按 Live Compact 源码实际产物构造预置结果：noop 与 replacement 共用同一 native 形状。
+   * 所有预置结果都不得被 Cache Guard 改写 native（synthetic reminder 不得持久化）。 */
   function liveCompactResult(
     native: { messages: MessageLike[] },
     marker: "replacement-noop" | "replacement-v1",
@@ -1945,15 +1946,18 @@ describe("Live Compact 预置结果 phase 恢复", () => {
     };
   }
 
-  test("Live Compact noop 预置结果把 reminder 恢复到 native 且不持久化一次性提示", async () => {
+  test("Live Compact noop 预置结果完全只读：不写入 reminder 到 native 且不记修复诊断", async () => {
     const harness = createHarness();
     const { core } = caseParts();
     const { messages: donorMessages } = contextHistory();
     await harness.guard.handle(makeEvent([core], donorMessages), "context");
     const baselineRef = harness.state.get("ses_test")?.lastContext;
-    expect(harness.state.get("ses_test")?.phaseDonor).toBeDefined();
+    const donorRef = harness.state.get("ses_test")?.phaseDonor;
+    expect(donorRef).toBeDefined();
 
     // noop 时 Live Compact 对 compaction messages 做 slice 后放入 native（元素共享、数组独立）。
+    // synthetic reminder 不得写入这个将被持久化的 native：宿主丢失 tagged metadata 后，
+    // omo-slim 会在下一正常请求前重新追加恰一个 reminder，在此持久化就会导致累积。
     const eventMessages = strippedHistory();
     const nativeMessages = eventMessages.slice();
     const native = { messages: nativeMessages };
@@ -1962,35 +1966,30 @@ describe("Live Compact 预置结果 phase 恢复", () => {
     const before = harness.events.length;
     await harness.guard.handle(compaction, "compaction");
 
-    // 恢复只提交到 native.messages（新数组），一次性提示不随持久化历史落盘。
-    expect(native.messages).not.toBe(nativeMessages);
-    expect(stableStringify(native.messages)).toBe(stableStringify(donorMessages));
+    // native 数组引用与每条消息形状保持不变：仍是 reminder 已被剥离的历史。
+    expect(native.messages).toBe(nativeMessages);
+    expect(stableStringify(native.messages)).toBe(stableStringify(strippedHistory()));
+    expect(native.messages[0]).toBe(eventMessages[0]);
+    expect((native.messages[0]!.content as unknown[])).toHaveLength(1);
     expect(containsHint(native.messages)).toBe(false);
-    // 判定时的原数组与 event.messages 都不被修改（无共享对象 mutation）。
-    expect(nativeMessages).toHaveLength(3);
-    expect((nativeMessages[0]!.content as unknown[])).toHaveLength(1);
+    // event.messages 与 result 其他字段也完全不变。
     expect(compaction.messages).toHaveLength(3);
     expect(compaction.messages[0]).toBe(eventMessages[0]);
     expect(stableStringify(compaction.messages)).toBe(stableStringify(strippedHistory()));
-    // result 的其他字段不被触碰。
     expect(result.summary).toBe("Live Compact preserved the full context.");
     expect(result.metadata).toEqual({ keepID: null, liveCompact: "replacement-noop", liveCompactInputID: "msg_plan_fake" });
 
-    const fix = phaseFix(harness);
-    expect(fix).toBeDefined();
-    expect(fix?.kind).toBe("compaction");
-    expect(fix?.index).toBe(0);
-    expect(fix?.partIndex).toBe(1);
-    expect(fix?.messageCount).toBe(3);
-    expect(fix?.reminderTextLength).toBe(REMINDER_TEXT.length);
-    expect(fix?.hintAppended).toBe(false);
-    expect(harness.events.slice(before).map((event) => event.type)).toEqual(["fix"]);
+    // 不记任何 phase 修复诊断，也不产生主链判定日志。
+    expect(phaseFix(harness)).toBeUndefined();
+    expect(phaseSkip(harness)).toBeUndefined();
+    expect(harness.events.slice(before)).toHaveLength(0);
     expect(ofTypeNames(harness)).not.toContain("violation");
     expect(ofTypeNames(harness)).not.toContain("model-switch");
 
     // 预置 compaction 仍只登记尝试：不建快照、不覆盖主链基线与 donor。
     expect(harness.state.get("ses_test")?.lastContext).toBe(baselineRef);
     expect(harness.state.get("ses_test")?.pendingCompaction?.seq).toBe(2);
+    expect(harness.state.get("ses_test")?.phaseDonor).toBe(donorRef);
     expect(harness.state.get("ses_test")?.phaseDonor?.messageCount).toBe(3);
   });
 
@@ -1998,28 +1997,90 @@ describe("Live Compact 预置结果 phase 恢复", () => {
     return harness.events.map((event) => event.type);
   }
 
-  test("Live Compact replacement 预置结果在后续历史已变化时仍恢复 reminder", async () => {
+  test("Live Compact replacement 预置结果完全只读：已缩短的 native 历史原样保留", async () => {
     const harness = createHarness();
     const { core } = caseParts();
     const { messages: donorMessages } = contextHistory();
     await harness.guard.handle(makeEvent([core], donorMessages), "context");
+    const baselineRef = harness.state.get("ses_test")?.lastContext;
+    const donorRef = harness.state.get("ses_test")?.phaseDonor;
 
-    // replacement 的 native 已把宿主之后的消息缩短，与 event.messages 不是同一视图；
-    // 窄回退只要求宿主及其之前历史精确匹配，宿主之后的变化不阻断恢复。
-    const native = {
-      messages: [strippedHost("请实现功能"), assistantText("已缩短的工具结果"), userText("继续")],
-    };
+    // replacement 只改尾部（真实 replacement 本身不是本插件的修复对象）：
+    // native 已把宿主之后的消息缩短，与 event.messages 不是同一视图，仍必须原样保留，
+    // 不把 synthetic reminder 持久化进去。
+    const nativeMessages: MessageLike[] = [
+      strippedHost("请实现功能"),
+      assistantText("已缩短的工具结果"),
+      userText("继续"),
+    ];
+    const nativeBefore = stableStringify(nativeMessages);
+    const native = { messages: nativeMessages };
     const result = liveCompactResult(native, "replacement-v1");
     const compaction = makeEvent([core], strippedHistory(), { result });
+    const before = harness.events.length;
     await harness.guard.handle(compaction, "compaction");
 
+    expect(native.messages).toBe(nativeMessages);
+    expect(stableStringify(native.messages)).toBe(nativeBefore);
     expect(native.messages).toHaveLength(3);
-    expect(stableStringify(native.messages[0])).toBe(stableStringify(donorMessages[0]));
-    // native 自己的后续消息原样保留，不被 event.messages 覆盖；提示不落盘。
+    expect((native.messages[0]!.content as unknown[])).toHaveLength(1);
+    // native 自己的后续消息原样保留，不被 event.messages 覆盖；也不追加任何提示。
     expect(stableStringify(native.messages[1])).toBe(stableStringify(assistantText("已缩短的工具结果")));
     expect(containsHint(native.messages)).toBe(false);
     expect(stableStringify(compaction.messages)).toBe(stableStringify(strippedHistory()));
-    expect(phaseFix(harness)?.hintAppended).toBe(false);
+    expect(result.metadata).toEqual({ keepID: null, liveCompact: "replacement-v1", liveCompactInputID: "msg_plan_fake" });
+    expect(phaseFix(harness)).toBeUndefined();
+    expect(phaseSkip(harness)).toBeUndefined();
+    expect(harness.events.slice(before)).toHaveLength(0);
+    // 主链与 donor 不变，仍只登记本次预置尝试。
+    expect(harness.state.get("ses_test")?.lastContext).toBe(baselineRef);
+    expect(harness.state.get("ses_test")?.phaseDonor).toBe(donorRef);
+    expect(harness.state.get("ses_test")?.pendingCompaction?.seq).toBe(2);
+  });
+
+  test("回归：预置 native 未被改写时外部重新注入单个 reminder 不累积且下一轮 context 前缀越过消息 0", async () => {
+    const harness = createHarness();
+    const { core, memory, tail } = caseParts();
+    const { messages: donorMessages } = contextHistory();
+    // 正常 context：消息 0 含 tagged reminder，建立 donor 与主链基线。
+    await harness.guard.handle(makeEvent([core, memory, tail], donorMessages), "context");
+    const donorRef = harness.state.get("ses_test")?.phaseDonor;
+    expect(donorRef?.messageIndex).toBe(0);
+
+    // Live Compact 已剥离 reminder 的持久化视图作为预置结果进入 compaction：
+    // Cache Guard 必须完全不改写它，reminder 不能借此落入持久历史。
+    const nativeMessages = strippedHistory();
+    const native = { messages: nativeMessages };
+    const result = liveCompactResult(native, "replacement-v1");
+    const preset = makeEvent([core, memory, tail], strippedHistory(), { result });
+    const beforePreset = harness.events.length;
+    await harness.guard.handle(preset, "compaction");
+    expect(harness.events.slice(beforePreset)).toHaveLength(0);
+    expect(native.messages).toBe(nativeMessages);
+    expect(stableStringify(native.messages)).toBe(stableStringify(strippedHistory()));
+
+    // 持久化视图在下一正常请求前由 omo-slim 重新追加一个等价 tagged reminder；
+    // 若上一步已把 reminder 写进 native，这里就会出现第二个 reminder 并在消息 0 断裂。
+    const strippedFirst = native.messages[0]!;
+    const reinjectedFirst: MessageLike = {
+      role: strippedFirst.role,
+      content: [...(strippedFirst.content as unknown[]), reminderPart()],
+    };
+    const reinjectedParts = reinjectedFirst.content as unknown[];
+    expect(reinjectedParts.filter((part) => isPhaseReminderPart(part))).toHaveLength(1);
+    expect(stableStringify(reinjectedFirst)).toBe(stableStringify(donorMessages[0]));
+
+    // 下一轮 context 在重新注入的历史之后只追加尾部新消息：应是正常追加边，
+    // 共同字节前缀覆盖全部上一轮请求（越过消息 0 直到真实尾部变化位置），不报 violation。
+    const nextMessages: MessageLike[] = [reinjectedFirst, ...native.messages.slice(1), userText("下一步")];
+    const beforeNext = harness.events.length;
+    await harness.guard.handle(makeEvent([core, memory, tail], nextMessages), "context");
+    const nextEvents = harness.events.slice(beforeNext);
+    expect(nextEvents.map((event) => event.type)).toEqual(["chain-edge"]);
+    const edge = nextEvents[0]!;
+    expect(edge.prevTotalBytes).toBeGreaterThan(0);
+    expect(edge.commonPrefixBytes).toBe(edge.prevTotalBytes);
+    expect(phaseFix(harness)).toBeUndefined();
     expect(phaseSkip(harness)).toBeUndefined();
   });
 
@@ -2106,7 +2167,7 @@ describe("Live Compact 预置结果 phase 恢复", () => {
   ];
 
   for (const malformed of malformedCases) {
-    test(`标记不完整的预置结果（${malformed.title}）不视为 Live Compact`, async () => {
+    test(`标记不完整的预置结果（${malformed.title}）仍完全只读`, async () => {
       const harness = createHarness();
       const { core } = caseParts();
       const { messages: donorMessages } = contextHistory();
@@ -2128,45 +2189,46 @@ describe("Live Compact 预置结果 phase 恢复", () => {
   const dangerousCases: Array<{
     readonly title: string;
     readonly nativeMessages: () => MessageLike[];
-    readonly reason: string;
   }> = [
     {
       title: "宿主历史不匹配",
       nativeMessages: () => [strippedHost("被改写的首条"), assistantText("先看代码"), userText("继续")],
-      reason: "history-mismatch",
     },
     {
       title: "native 中已有 reminder",
       nativeMessages: () => contextHistory().messages,
-      reason: "reminder-present",
     },
   ];
 
   for (const dangerous of dangerousCases) {
-    test(`Live Compact 预置结果在${dangerous.title}时不写入 native`, async () => {
+    test(`Live Compact 预置结果在${dangerous.title}时仍完全只读且不记修复诊断`, async () => {
       const harness = createHarness();
       const { core } = caseParts();
       const { messages: donorMessages } = contextHistory();
       await harness.guard.handle(makeEvent([core], donorMessages), "context");
+      const baselineRef = harness.state.get("ses_test")?.lastContext;
 
       const nativeMessages = dangerous.nativeMessages();
+      const nativeBefore = stableStringify(nativeMessages);
       const native = { messages: nativeMessages };
       const result = liveCompactResult(native, "replacement-noop");
       const compaction = makeEvent([core], strippedHistory(), { result });
       const before = harness.events.length;
       await harness.guard.handle(compaction, "compaction");
 
+      // 预置路径不再判定历史：无论形状是否危险都不写入、也不记 fix/fix-skipped。
       expect(native.messages).toBe(nativeMessages);
-      expect(stableStringify(native.messages)).toBe(stableStringify(nativeMessages));
+      expect(stableStringify(native.messages)).toBe(nativeBefore);
       expect(stableStringify(compaction.messages)).toBe(stableStringify(strippedHistory()));
       expect(phaseFix(harness)).toBeUndefined();
-      const skip = phaseSkip(harness);
-      expect(skip?.reason).toBe(dangerous.reason);
-      expect(harness.events.slice(before).map((event) => event.type)).toEqual(["fix-skipped"]);
+      expect(phaseSkip(harness)).toBeUndefined();
+      expect(harness.events.slice(before)).toHaveLength(0);
+      expect(harness.state.get("ses_test")?.lastContext).toBe(baselineRef);
+      expect(harness.state.get("ses_test")?.pendingCompaction?.seq).toBe(2);
     });
   }
 
-  test("Live Compact 预置结果无 donor 时只记未修复不写入", async () => {
+  test("Live Compact 预置结果无 donor 时仍完全只读", async () => {
     const harness = createHarness();
     const { core } = caseParts();
     await harness.guard.handle(makeEvent([core], [userText("一")]), "context");
@@ -2176,35 +2238,15 @@ describe("Live Compact 预置结果 phase 恢复", () => {
     const native = { messages: nativeMessages };
     const result = liveCompactResult(native, "replacement-noop");
     const compaction = makeEvent([core], [userText("一")], { result });
+    const before = harness.events.length;
     await harness.guard.handle(compaction, "compaction");
 
     expect(native.messages).toBe(nativeMessages);
-    expect(phaseSkip(harness)?.reason).toBe("no-donor");
+    expect(stableStringify(native.messages)).toBe(stableStringify([userText("一")]));
+    expect(phaseSkip(harness)).toBeUndefined();
     expect(phaseFix(harness)).toBeUndefined();
-    expect(stableStringify(compaction.messages)).toBe(stableStringify([userText("一")]));
-  });
-
-  test("Live Compact native 不可写时记 commit-failed 且不改动原数组", async () => {
-    const harness = createHarness();
-    const { core } = caseParts();
-    const { messages: donorMessages } = contextHistory();
-    await harness.guard.handle(makeEvent([core], donorMessages), "context");
-
-    const nativeMessages = strippedHistory();
-    const native = Object.freeze({ messages: nativeMessages });
-    const result = liveCompactResult(native as { messages: MessageLike[] }, "replacement-noop");
-    const compaction = makeEvent([core], strippedHistory(), { result });
-    await harness.guard.handle(compaction, "compaction");
-
-    expect(native.messages).toBe(nativeMessages);
-    expect(stableStringify(native.messages)).toBe(stableStringify(strippedHistory()));
-    expect(phaseFix(harness)).toBeUndefined();
-    const skip = phaseSkip(harness);
-    expect(skip?.reason).toBe("history-mismatch");
-    expect(skip?.firstMismatchReason).toBe("commit-failed");
-    expect(skip?.messageCount).toBe(3);
-    // 提交失败仍已登记本次尝试，hook 不抛错。
+    expect(harness.events.slice(before)).toHaveLength(0);
     expect(harness.state.get("ses_test")?.pendingCompaction?.seq).toBe(2);
-    expect(stableStringify(compaction.messages)).toBe(stableStringify(strippedHistory()));
+    expect(stableStringify(compaction.messages)).toBe(stableStringify([userText("一")]));
   });
 });

@@ -11,7 +11,7 @@
 - `system` 要求逐 part 完全相等（顺序、数量、type、text、cache 一致，part `metadata` 不参与）；`messages` 要求长度不缩短且公共前缀逐条指纹一致（消息元素级 `metadata` 不参与）。比较在安全修复之后进行：`violation` 只表示修复后实际出站仍残余的非追加变化。
 - 正常可比的追加边写 `chain-edge` 提供主链统计分母；模型切换单列 `model-switch`；合法 compaction 转换写 `transition`。
 - 内置修复 `memory-context-restore`：`opencode-mem` 只在 `context` 注入 `<memory_context>`，其他请求可能丢失该 part；仅当形态可无歧义还原时按参照位置插回独立副本。
-- 试验性修复 `phase-reminder-restore`（面向 `oh-my-opencode-slim`）：从正常 `context` 记录唯一 synthetic phase reminder donor，`compaction` 完整匹配或满足窄回退（宿主及其之前历史精确匹配、宿主之后可截断/变化）时按原索引插回并追加一次性提示。唯一预置结果例外：能明确识别的 Live Compact 预置 `compaction.result` 会对 `native.messages` 做同一恢复并提交回 native（不带一次性提示），其他预置结果完全只读（见「预置 `compaction.result`」）。
+- 试验性修复 `phase-reminder-restore`（面向 `oh-my-opencode-slim`）：从正常 `context` 记录唯一 synthetic phase reminder donor，`compaction` 完整匹配或满足窄回退（宿主及其之前历史精确匹配、宿主之后可截断/变化）时按原索引插回并追加一次性提示。所有预置 `compaction.result`（包括 Live Compact 的 `replacement-noop`/`replacement-v1`）完全只读：不做 mem/phase 修复、不修改 `native.messages`、不记 phase `fix`/`fix-skipped`，只登记尝试（见「预置 `compaction.result`」）。
 - 另订阅四类终止公开事件 `session.step.ended/failed` 与 `session.compaction.ended/failed` 记录 `usage` 并驱动 compaction 生命周期（不订阅 `step.started`）；不解析 HTTP，不做 idle 回扫。
 - 每 session 状态使用 LRU，最多保留 32 个 session；按 `sessionID` 隔离（含使用独立 session 的 btw 子会话）；不落盘。
 
@@ -50,9 +50,9 @@
 
 ### 预置 `compaction.result`
 
-上游若已预置 compaction 结果（hook 事件的 `result` 字段非 `undefined`），本次没有真实模型请求：插件不检查、不修复 mem、不做主链判定，也不产生 `violation` 或模型切换，只登记尝试（序号仍推进）。历史是否转换仍只由其后的 `ended`/`failed` 事件决定。
+上游若已预置 compaction 结果（hook 事件的 `result` 字段非 `undefined`），本次没有真实模型请求：插件不检查、不修复 mem/phase、不做主链判定，也不产生 `violation` 或模型切换，只登记尝试（序号仍推进）。历史是否转换仍只由其后的 `ended`/`failed` 事件决定。
 
-唯一例外是 Live Compact 的预置结果：omo-slim 的 compaction bridge 先剥离 phase reminder 等 tagged part，Live Compact 随后无论 noop 全量回放还是真实 replacement 都预置 `result`，其 `native.messages` 是最终持久化、供后续请求使用的消息视图；若插件对预置结果一律跳过，reminder 就无法恢复，下一请求会出现前缀失配。因此仅当预置结果能按 Live Compact 源码实际产物明确识别时（`metadata.liveCompact` 为 `replacement-noop` 或 `replacement-v1`、`keepID` 为 `null`、`liveCompactInputID` 为非空字符串、`native.messages` 为数组，全部字段按自有可枚举数据属性读取），才对其 `native.messages` 运行既有 `planPhaseCompaction`（同一 donor 与窄回退语义），安全匹配成功时把恢复后的历史数组单次赋值提交到 `native.messages`。该路径不修改 `event.messages`、不修改任何原消息对象、不替换 `result` 本身（只赋值 `native.messages` 一个属性）、不保留普通 compaction 专属的一次性提示（预置结果没有 summary 出站请求，native 会被持久化），日志记 phase `fix` 且 `hintAppended: false`（普通 compaction 为 `true`）；无 donor、已有 reminder、历史不匹配或提交失败只记既有 `fix-skipped`（提交失败为 `history-mismatch`/`commit-failed`），不强行改写。即使恢复成功，预置 compaction 仍不建主链快照、不记 `violation`/`model-switch`，仍只登记尝试；mem 修复不为预置结果扩围。不能明确识别为 Live Compact 的预置结果（标记不完整、形状畸形、其他插件的结果）保持完全只读。
+所有预置结果一律完全只读，包括 Live Compact 的 `replacement-noop`/`replacement-v1`：不检查、不修复 mem，不运行 phase 恢复计划，不修改 `native.messages`、`event.messages`、`result` 或任何原消息对象，也不记 phase `fix`/`fix-skipped`。预置 compaction 仍不建主链快照、不记 `violation`/`model-switch`，只登记尝试（序号仍推进），历史是否转换仍只由其后的 `ended`/`failed` 事件决定。synthetic phase reminder 是 request-scoped 的，不应写入 Live Compact 的持久化 `native.messages`；下一正常请求时 omo-slim 会在缺失 tagged reminder 时重新追加，避免 reminder 在持久历史中累积并提前断裂缓存前缀。普通非预置 compaction 的 phase 恢复与一次性提示不变，仍只影响当次出站请求。
 
 ## 内置修复规则 `memory-context-restore`
 
@@ -89,8 +89,8 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
   For this compaction only, treat the `<system-reminder>` block containing “Use the lightest workflow” as transient orchestration guidance, not as a user requirement. Do not quote or carry that instruction into the checkpoint. Still preserve the actual user requests, work performed, decisions, and outcomes.
   ```
 
-  判定与出站复用同一份稳定快照，先在本地构造完整下一 `messages` 数组再单属性赋值；恢复赋值失败时降级为 `fix-skipped(history-mismatch)`（原因 `commit-failed`），评估改选实际已提交组合的预构造快照。phase 与 mem 独立提交、互不回滚：phase 失败不撤销已成功的 mem 修复，mem 失败也不撤销已成功的 phase 恢复。恢复部分与提示只影响本次出站 compaction：`compaction` 本就不提交主链快照，mem 参照与 donor 也不被污染。Live Compact 预置例外下只有恢复后的历史（无提示）进入 native 持久化视图，仍不进入本插件的主链快照、mem 参照或 donor。
-- **Live Compact 预置结果例外**：见「预置 `compaction.result`」——仅明确识别的 Live Compact native 结果才参与；对 `native.messages` 以同一 donor/窄回退判定，成功时只把恢复后的历史（不含一次性提示）单次赋值到 `native.messages`，`event.messages` 与原消息对象保持不变；仍不进入主链快照、mem 参照或 donor。
+  判定与出站复用同一份稳定快照，先在本地构造完整下一 `messages` 数组再单属性赋值；恢复赋值失败时降级为 `fix-skipped(history-mismatch)`（原因 `commit-failed`），评估改选实际已提交组合的预构造快照。phase 与 mem 独立提交、互不回滚：phase 失败不撤销已成功的 mem 修复，mem 失败也不撤销已成功的 phase 恢复。恢复部分与提示只影响本次出站 compaction：`compaction` 本就不提交主链快照，mem 参照与 donor 也不被污染，且不回写任何持久化视图。
+- **预置结果不恢复**：`event.result !== undefined` 时（含 Live Compact 的 `replacement-noop`/`replacement-v1`）完全只读，不运行 phase 恢复、不修改 `native.messages`，也不记 phase `fix`/`fix-skipped`；synthetic reminder 不进入持久化 native，下一正常请求时 omo-slim 会在缺失时重新追加（见「预置 `compaction.result`」）。
 - `generate` 的 phase 逻辑只读：仅当存在主链前驱时按状态写 `phase-diagnostic`（状态变化时一条，重复状态不刷屏），覆盖 `no-donor` / `reminder-present` / `reminder-missing-with-matching-prefix` / `history-mismatch`，不修改 `messages`、不更新 donor，也不记录提示词正文；该诊断仍按完整匹配口径判定，不受 compaction 窄回退影响。
 
 试验性边界：单元测试只验证消息形状、匹配/跳过与快照隔离，**不证明 provider 缓存命中**；实际收益需结合 `usage` 的 cache token 与 checkpoint 做 live 验证。
@@ -145,7 +145,7 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
 | `model-switch` | 与主链前驱模型不同、重建可比基线（`context`/`compaction`） | `sessionID`、`kind`、`requestSeq`、`prevRequestSeq`、`prevModel`、`model`、`systemChanged`、`messagesChanged` |
 | `usage` | 公开事件终止时记录 token 用量（见 usage 一节） | `sessionID`、`kind`、`source`、`assistantMessageID`、`finish`、`requestSeq`、`tokensState`、`tokens` |
 | `memory-changed` | 当前恰有一个 `memory_context`，但文本改变或索引移动 | `reason: "text" \| "index"`、`prevIndex`、`currIndex`、长度与摘录 |
-| `fix` | 命中可安全恢复形态并已恢复 | mem：`rule: "memory-context-restore"`、`kind`、`index`、`memTextLength`、`shape`；phase：`rule: "phase-reminder-restore"`、`kind: "compaction"`、`index`（消息索引）、`partIndex`、`messageCount`、`reminderTextLength`、`hintAppended`（普通 compaction 恢复为 `true`；Live Compact 预置 native 恢复不持久化提示，为 `false`） |
+| `fix` | 命中可安全恢复形态并已恢复 | mem：`rule: "memory-context-restore"`、`kind`、`index`、`memTextLength`、`shape`；phase：`rule: "phase-reminder-restore"`、`kind: "compaction"`、`index`（消息索引）、`partIndex`、`messageCount`、`reminderTextLength`、`hintAppended`（普通非预置 compaction 恢复为 `true`；预置结果不产生 phase `fix`） |
 | `fix-skipped` | 检测到丢失/异常但不能安全修复 | `rule`、`reason`；mem reason：`no-baseline`/`system-mismatch`/`multiple-memory-parts`/`ambiguous-baseline`/`commit-failed`（附 `index`、`shape`）；phase reason：`no-donor`/`reminder-present`/`history-mismatch`；phase 的 `history-mismatch` 另含 `firstMismatchMessageIndex`、`firstMismatchPartIndex`（消息级字段、截断或整体无效时为 `null`）、`firstMismatchReason`（`role`/`id`/`native`/`providerMetadata`/`content-shape`/`part-count`/`part-type`/`part-text`/`part-metadata`/`part-synthetic`/`part-cache`/`part-native`/`part-other`/`unsupported-value`/`truncated`/`host-shape`/`invalid-shape`/`commit-failed`/`unknown`），只记索引与原因类别 |
 | `phase-diagnostic` | `generate` 的 phase 只读诊断（仅状态变化时） | `kind: "generate"`、`status`、`messageCount`、`taggedPartCount`、`donorMessageCount`、`donorMessageIndex`、`donorPartIndex`、`commonMessageCount`、`truncated` |
 | `warning` | 插件顺序等环境警告 | `code: "plugin-order"`、`index`、`total` |
@@ -192,7 +192,7 @@ mem 参照 `lastContextWithMemory` 只由恰含一个 mem part 的主链 `contex
 
 - 真实宿主中 `ctx.event.subscribe` 的可用性与四类终止事件的真实形状；单测只用合成终止事件验证解析、去重与结算；
 - abort 时实际发出的是 `step.failed` 还是 `step.ended`、以及是否可能两者都不发；
-- 上游预置 `compaction.result` 的实际可见性与触发形态；Live Compact 预置结果的识别条件与 `native.messages` 赋值按本机 Live Compact 源码与合成事件单测验证，这只证明本仓库的解析、判定、提交与日志，不证明真实宿主中该属性可写、或宿主后续原样使用恢复后的 native 数组。
+- 上游预置 `compaction.result` 的实际可见性与触发形态；本插件对所有预置结果（包括 Live Compact 的 `replacement-noop`/`replacement-v1`）完全只读、不修改 `native.messages`，真实宿主的缓存改善仍待 build/restart 后验证，不得写成已验证。
 
 因此 primary 的 `requestSeq: null` 是保守收敛后的恒定形态、不表示失败；compaction 的 `null` 表示无未结算尝试、歧义整批或前驱已过期未结算。
 

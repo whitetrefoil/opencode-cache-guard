@@ -49,8 +49,9 @@ export interface GuardEventLike {
   /**
    * compaction 事件可能被上游预置结果，从而跳过真实模型请求。
    * Guard 在最后执行，能看到该字段；非 undefined 表示本次不是实际出站请求。
-   * 唯一例外：能明确识别为 Live Compact 的预置结果会在其 native.messages 上
-   * 单次提交 phase 恢复后的历史（不替换 result 本身、不改其其他字段）。
+   * 所有预置结果（含 Live Compact）一律完全只读：不修改 native.messages、
+   * event.messages 或 result 本身。synthetic phase reminder 是请求级瞬态内容，
+   * 不得持久化进 native.messages，否则宿主下次重新注入时会累积重复 reminder。
    */
   readonly result?: unknown;
   /**
